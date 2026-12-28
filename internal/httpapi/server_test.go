@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1245,5 +1246,61 @@ func TestPreUpgradeDeviceBindsClientIDOnMePingAndReusesFolder(t *testing.T) {
 	photos, err := filepath.Glob(filepath.Join(env.dataDir, "photos", storageDir, "2026", "12", "*.jpg"))
 	if err != nil || len(photos) != 2 {
 		t.Fatalf("expected 2 photos unified in %s, got %d (err=%v)", storageDir, len(photos), err)
+	}
+}
+
+func TestAuthenticateDeviceThrottlesLastSeenAndChecksRevocationLive(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	devID, rawToken := env.pairTestDevice(t, "Throttle Test Pixel")
+	tokenHash := auth.SHA256Hex(rawToken)
+
+	initialDev, err := env.db.GetDeviceByID(ctx, devID)
+	if err != nil {
+		t.Fatalf("GetDeviceByID: %v", err)
+	}
+	baseTime, err := time.Parse(time.RFC3339, initialDev.LastSeenAt)
+	if err != nil {
+		t.Fatalf("parse initial LastSeenAt %q: %v", initialDev.LastSeenAt, err)
+	}
+
+	// Within 30s: auth succeeds, but last_seen_at stays unchanged (no SQLite write).
+	withinWindow := baseTime.Add(15 * time.Second)
+	auth1, err := env.db.AuthenticateDevice(ctx, tokenHash, withinWindow)
+	if err != nil {
+		t.Fatalf("AuthenticateDevice within window: %v", err)
+	}
+	if auth1.LastSeenAt != initialDev.LastSeenAt {
+		t.Fatalf("expected LastSeenAt to stay %q within 30s, got %q", initialDev.LastSeenAt, auth1.LastSeenAt)
+	}
+
+	// Stored DB row also still holds initial LastSeenAt.
+	after1, err := env.db.GetDeviceByID(ctx, devID)
+	if err != nil {
+		t.Fatalf("GetDeviceByID after withinWindow: %v", err)
+	}
+	if after1.LastSeenAt != initialDev.LastSeenAt {
+		t.Fatalf("expected DB LastSeenAt unchanged at %q, got %q", initialDev.LastSeenAt, after1.LastSeenAt)
+	}
+
+	// Older than 30s: last_seen_at is updated cleanly.
+	pastWindow := baseTime.Add(31 * time.Second)
+	auth2, err := env.db.AuthenticateDevice(ctx, tokenHash, pastWindow)
+	if err != nil {
+		t.Fatalf("AuthenticateDevice past window: %v", err)
+	}
+	expectedUpdated := pastWindow.UTC().Format(time.RFC3339)
+	if auth2.LastSeenAt != expectedUpdated {
+		t.Fatalf("expected LastSeenAt updated to %q, got %q", expectedUpdated, auth2.LastSeenAt)
+	}
+
+	// Revocation takes effect immediately even within the 30s window.
+	revoked, err := env.db.RevokeDevice(ctx, devID, pastWindow.Add(1*time.Second))
+	if err != nil || !revoked {
+		t.Fatalf("RevokeDevice failed: revoked=%v err=%v", revoked, err)
+	}
+	if _, err := env.db.AuthenticateDevice(ctx, tokenHash, pastWindow.Add(2*time.Second)); !errors.Is(err, db.ErrDeviceNotFound) {
+		t.Fatalf("expected ErrDeviceNotFound immediately after revoke, got %v", err)
 	}
 }

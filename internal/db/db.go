@@ -91,7 +91,7 @@ func Open(dataDir string) (*DB, error) {
 	pragmas := []string{
 		"PRAGMA journal_mode = WAL;",
 		"PRAGMA foreign_keys = ON;",
-		"PRAGMA synchronous = FULL;",
+		"PRAGMA synchronous = NORMAL;",
 		"PRAGMA busy_timeout = 5000;",
 	}
 	for _, p := range pragmas {
@@ -753,7 +753,22 @@ func (d *DB) ConsumePairingCodeAndCreateDevice(
 	}, false, nil
 }
 
-// AuthenticateDevice looks up an active device by token_hash and updates last_seen_at.
+const lastSeenUpdateInterval = 30 * time.Second
+
+func shouldUpdateLastSeen(lastSeenRaw string, now time.Time) bool {
+	trimmed := strings.TrimSpace(lastSeenRaw)
+	if trimmed == "" {
+		return true
+	}
+	parsed, err := time.Parse(time.RFC3339, trimmed)
+	if err != nil {
+		return true
+	}
+	return now.Sub(parsed) > lastSeenUpdateInterval
+}
+
+// AuthenticateDevice looks up an active device by token_hash and updates last_seen_at
+// at most once per 30 seconds to avoid unnecessary SQLite writes on frequent pings.
 func (d *DB) AuthenticateDevice(ctx context.Context, tokenHash string, now time.Time) (*Device, error) {
 	var dev Device
 	err := d.sql.QueryRowContext(
@@ -766,6 +781,10 @@ func (d *DB) AuthenticateDevice(ctx context.Context, tokenHash string, now time.
 	}
 	if err != nil {
 		return nil, err
+	}
+
+	if !shouldUpdateLastSeen(dev.LastSeenAt, now) {
+		return &dev, nil
 	}
 
 	nowStr := now.UTC().Format(time.RFC3339)
