@@ -23,7 +23,7 @@ var (
 	ErrDeviceNotFound     = errors.New("device not found")
 )
 
-// Device represents a paired client device.
+// Device represents a paired client device and its verified backup usage.
 type Device struct {
 	ID         string
 	Name       string
@@ -31,6 +31,16 @@ type Device struct {
 	CreatedAt  string
 	LastSeenAt string
 	RevokedAt  sql.NullString
+	PhotoCount int64
+	TotalBytes int64
+}
+
+// ServerStats holds server-wide paired device and verified backup storage counters.
+type ServerStats struct {
+	ActiveDevices    int
+	RevokedDevices   int
+	TotalPhotos      int64
+	TotalStoredBytes int64
 }
 
 // Upload represents a photo upload lifecycle record.
@@ -321,11 +331,26 @@ func (d *DB) RotateDeviceToken(ctx context.Context, deviceID, newTokenHash strin
 	return nil
 }
 
-// ListDevices returns all paired devices ordered by creation time descending.
+// ListDevices returns all paired devices with verified backup counts and byte totals.
 func (d *DB) ListDevices(ctx context.Context) ([]Device, error) {
 	rows, err := d.sql.QueryContext(
 		ctx,
-		`SELECT id, name, token_hash, created_at, last_seen_at, revoked_at FROM devices ORDER BY created_at DESC`,
+		`SELECT
+			d.id,
+			d.name,
+			d.token_hash,
+			d.created_at,
+			d.last_seen_at,
+			d.revoked_at,
+			COUNT(u.upload_id) AS photo_count,
+			COALESCE(SUM(COALESCE(u.actual_size_bytes, u.expected_size_bytes)), 0) AS total_bytes
+		 FROM devices d
+		 LEFT JOIN uploads u
+		   ON u.device_id = d.id
+		  AND u.status = 'SERVER_VERIFIED'
+		  AND u.durable = 1
+		 GROUP BY d.id, d.name, d.token_hash, d.created_at, d.last_seen_at, d.revoked_at
+		 ORDER BY d.created_at DESC`,
 	)
 	if err != nil {
 		return nil, err
@@ -335,12 +360,48 @@ func (d *DB) ListDevices(ctx context.Context) ([]Device, error) {
 	var devices []Device
 	for rows.Next() {
 		var dev Device
-		if err := rows.Scan(&dev.ID, &dev.Name, &dev.TokenHash, &dev.CreatedAt, &dev.LastSeenAt, &dev.RevokedAt); err != nil {
+		if err := rows.Scan(
+			&dev.ID,
+			&dev.Name,
+			&dev.TokenHash,
+			&dev.CreatedAt,
+			&dev.LastSeenAt,
+			&dev.RevokedAt,
+			&dev.PhotoCount,
+			&dev.TotalBytes,
+		); err != nil {
 			return nil, err
 		}
 		devices = append(devices, dev)
 	}
 	return devices, rows.Err()
+}
+
+// GetServerStats returns aggregate counts of active/revoked devices and verified stored photos/bytes.
+func (d *DB) GetServerStats(ctx context.Context) (ServerStats, error) {
+	var stats ServerStats
+	if err := d.sql.QueryRowContext(
+		ctx,
+		`SELECT
+			COALESCE(SUM(CASE WHEN revoked_at IS NULL THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN revoked_at IS NOT NULL THEN 1 ELSE 0 END), 0)
+		 FROM devices`,
+	).Scan(&stats.ActiveDevices, &stats.RevokedDevices); err != nil {
+		return ServerStats{}, err
+	}
+
+	if err := d.sql.QueryRowContext(
+		ctx,
+		`SELECT
+			COUNT(*),
+			COALESCE(SUM(COALESCE(actual_size_bytes, expected_size_bytes)), 0)
+		 FROM uploads
+		 WHERE status = 'SERVER_VERIFIED' AND durable = 1`,
+	).Scan(&stats.TotalPhotos, &stats.TotalStoredBytes); err != nil {
+		return ServerStats{}, err
+	}
+
+	return stats, nil
 }
 
 // RevokeDevice marks a device as revoked. Returns true if an active device was revoked.

@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -18,6 +23,29 @@ import (
 	"click-server/internal/httpapi"
 	"click-server/internal/storage"
 )
+
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (sw *syncWriter) Write(p []byte) (int, error) {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return sw.w.Write(p)
+}
+
+func (sw *syncWriter) Println(a ...any) {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	fmt.Fprintln(sw.w, a...)
+}
+
+func (sw *syncWriter) Print(s string) {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	fmt.Fprint(sw.w, s)
+}
 
 func main() {
 	ui := cliui.New()
@@ -32,6 +60,8 @@ func main() {
 		err = runServe(ui, os.Args[2:])
 	case "pair", "pair-code":
 		err = runPairCode(ui, os.Args[2:])
+	case "status", "stats":
+		err = runStatus(ui, os.Args[2:])
 	case "devices":
 		err = runDevices(ui, os.Args[2:])
 	case "-h", "--help", "help":
@@ -55,8 +85,10 @@ func printUsage(ui *cliui.UI) {
 	fmt.Println("  click-server serve [--addr :8080] [--data-dir ./data] [--pair] [--public-url https://...]")
 	fmt.Println("  click-server pair [--ttl 10m] [--data-dir ./data] [--addr :8080] [--public-url https://...]")
 	fmt.Println("  click-server pair-code [--ttl 10m] [--data-dir ./data] [--addr :8080] [--public-url https://...]")
+	fmt.Println("  click-server status [--data-dir ./data]")
 	fmt.Println("  click-server devices list [--data-dir ./data]")
 	fmt.Println("  click-server devices revoke <deviceId> [--data-dir ./data]")
+	fmt.Println("  click-server devices remove <deviceId> [--data-dir ./data]")
 	fmt.Println()
 	fmt.Println("Environment:")
 	fmt.Println("  CLICK_ADDR           Listen address (default :8080)")
@@ -123,22 +155,32 @@ func runServe(ui *cliui.UI, args []string) error {
 		}
 	}
 
-	endpoints := cliui.DetectEndpoints(cfg.Addr, cfg.PublicURL)
-	panel := ui.RenderStartupPanel(cliui.StartupSummary{
-		Version:          config.Version,
-		ServerName:       cfg.ServerName,
-		ServerID:         serverID,
-		APIVersion:       config.APIVersion,
-		DataDir:          absDataDir,
-		PairedDevices:    activeDevices,
-		Endpoints:        endpoints,
-		PairingCode:      pairCode,
-		PairingExpiresAt: pairExpiresAt,
-	})
-	fmt.Println(panel)
-	fmt.Println()
+	out := &syncWriter{w: os.Stdout}
+	interactive := cliui.HasInteractiveStdin()
 
-	apiServer := httpapi.NewServer(cfg, database, store, ui, os.Stdout, serverID)
+	printStartupBanner := func(code string, expiresAt time.Time, activeCount int) {
+		endpoints := cliui.DetectEndpoints(cfg.Addr, cfg.PublicURL)
+		panel := ui.RenderStartupPanel(cliui.StartupSummary{
+			Version:          config.Version,
+			ServerName:       cfg.ServerName,
+			ServerID:         serverID,
+			APIVersion:       config.APIVersion,
+			DataDir:          absDataDir,
+			PairedDevices:    activeCount,
+			Endpoints:        endpoints,
+			PairingCode:      code,
+			PairingExpiresAt: expiresAt,
+		})
+		out.Println(panel)
+		if interactive {
+			out.Println(ui.RenderControlsBar())
+		}
+		out.Println()
+	}
+
+	printStartupBanner(pairCode, pairExpiresAt, activeDevices)
+
+	apiServer := httpapi.NewServer(cfg, database, store, ui, out, serverID)
 	httpSrv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           apiServer.Handler(),
@@ -156,23 +198,205 @@ func runServe(ui *cliui.UI, args []string) error {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
+	quitCh := make(chan struct{}, 1)
+	if interactive {
+		go runInteractiveControls(ui, cfg, database, out, serverID, quitCh, printStartupBanner)
+	}
+
+	gracefulShutdown := func(reason string) error {
+		out.Println()
+		out.Println(ui.StatusLine("WARN", reason))
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			return fmt.Errorf("graceful shutdown: %w", err)
+		}
+		out.Println(ui.StatusLine("OK", "Server stopped cleanly."))
+		return nil
+	}
+
 	select {
 	case err := <-errCh:
 		if err != nil {
 			return err
 		}
 	case sig := <-sigCh:
-		fmt.Println()
-		fmt.Println(ui.StatusLine("WARN", fmt.Sprintf("Received %s, shutting down gracefully...", sig.String())))
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-			return fmt.Errorf("graceful shutdown: %w", err)
-		}
-		fmt.Println(ui.StatusLine("OK", "Server stopped cleanly."))
+		return gracefulShutdown(fmt.Sprintf("Received %s, shutting down gracefully...", sig.String()))
+	case <-quitCh:
+		return gracefulShutdown("Quit requested, shutting down gracefully...")
 	}
 
 	return nil
+}
+
+func runInteractiveControls(
+	ui *cliui.UI,
+	cfg config.Config,
+	database *db.DB,
+	out *syncWriter,
+	serverID string,
+	quitCh chan<- struct{},
+	printStartupBanner func(code string, expiresAt time.Time, activeCount int),
+) {
+	reader := bufio.NewReader(os.Stdin)
+	ctx := context.Background()
+
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return
+		}
+		cmd := strings.ToLower(strings.TrimSpace(line))
+		if cmd == "" {
+			out.Println(ui.RenderControlsBar())
+			continue
+		}
+
+		switch cmd {
+		case "p":
+			code, expiresAt, err := createAndStorePairingCode(ctx, database, 10*time.Minute)
+			if err != nil {
+				out.Println(ui.StatusLine("ERR", fmt.Sprintf("Failed to generate pairing code: %v", err)))
+				continue
+			}
+			endpoints := cliui.DetectEndpoints(cfg.Addr, cfg.PublicURL)
+			out.Println()
+			out.Println(ui.RenderPairCodeBox(code, expiresAt, endpoints))
+			out.Println(ui.RenderControlsBar())
+
+		case "d":
+			devices, err := database.ListDevices(ctx)
+			if err != nil {
+				out.Println(ui.StatusLine("ERR", fmt.Sprintf("Failed to list devices: %v", err)))
+				continue
+			}
+			out.Println()
+			out.Println(ui.RenderDevicesTable(devices))
+			out.Println(ui.RenderControlsBar())
+
+		case "s":
+			stats, err := database.GetServerStats(ctx)
+			if err != nil {
+				out.Println(ui.StatusLine("ERR", fmt.Sprintf("Failed to read stats: %v", err)))
+				continue
+			}
+			devices, err := database.ListDevices(ctx)
+			if err != nil {
+				out.Println(ui.StatusLine("ERR", fmt.Sprintf("Failed to list devices: %v", err)))
+				continue
+			}
+			out.Println()
+			out.Println(ui.RenderStatusReport(cliui.StatusSummary{
+				Version:    config.Version,
+				APIVersion: config.APIVersion,
+				ServerName: cfg.ServerName,
+				ServerID:   serverID,
+				DataDir:    cfg.DataDir,
+				Stats:      stats,
+			}, devices))
+			out.Println(ui.RenderControlsBar())
+
+		case "r":
+			handleInteractiveRevoke(ui, database, out, reader)
+			out.Println(ui.RenderControlsBar())
+
+		case "c":
+			activeCount, err := database.CountActiveDevices(ctx)
+			if err != nil {
+				out.Println(ui.StatusLine("ERR", fmt.Sprintf("Failed to count devices: %v", err)))
+				continue
+			}
+			out.Print("\x1b[2J\x1b[H")
+			printStartupBanner("", time.Time{}, activeCount)
+
+		case "q":
+			select {
+			case quitCh <- struct{}{}:
+			default:
+			}
+			return
+
+		default:
+			out.Println(ui.StatusLine("WARN", fmt.Sprintf("Unknown command %q.", cmd)))
+			out.Println(ui.RenderControlsBar())
+		}
+	}
+}
+
+func handleInteractiveRevoke(ui *cliui.UI, database *db.DB, out *syncWriter, reader *bufio.Reader) {
+	ctx := context.Background()
+	devices, err := database.ListDevices(ctx)
+	if err != nil {
+		out.Println(ui.StatusLine("ERR", fmt.Sprintf("Failed to list devices: %v", err)))
+		return
+	}
+
+	var active []db.Device
+	for _, d := range devices {
+		if !d.RevokedAt.Valid {
+			active = append(active, d)
+		}
+	}
+	if len(active) == 0 {
+		out.Println(ui.StatusLine("INFO", "No active devices to revoke."))
+		return
+	}
+
+	out.Println()
+	out.Println(ui.StatusLine("PAIR", "Active paired devices:"))
+	for i, d := range active {
+		out.Println(fmt.Sprintf("  [%d] %s  %-22s  %d photos  (%s)",
+			i+1, d.ID, d.Name, d.PhotoCount, cliui.FormatBytes(d.TotalBytes)))
+	}
+	out.Print("Enter device ID or number to revoke (blank to cancel): ")
+
+	selectionLine, err := reader.ReadString('\n')
+	if err != nil {
+		return
+	}
+	selection := strings.TrimSpace(selectionLine)
+	if selection == "" {
+		out.Println(ui.StatusLine("INFO", "Revoke cancelled."))
+		return
+	}
+
+	var target *db.Device
+	if idx, convErr := strconv.Atoi(selection); convErr == nil && idx >= 1 && idx <= len(active) {
+		target = &active[idx-1]
+	} else {
+		for i := range active {
+			if active[i].ID == selection {
+				target = &active[i]
+				break
+			}
+		}
+	}
+	if target == nil {
+		out.Println(ui.StatusLine("ERR", fmt.Sprintf("Active device %q not found.", selection)))
+		return
+	}
+
+	out.Print(fmt.Sprintf("Revoke %q (%s)? Backed-up photos stay safe on disk [y/N]: ", target.Name, target.ID))
+	confirmLine, err := reader.ReadString('\n')
+	if err != nil {
+		return
+	}
+	confirm := strings.ToLower(strings.TrimSpace(confirmLine))
+	if confirm != "y" && confirm != "yes" {
+		out.Println(ui.StatusLine("INFO", "Revoke cancelled."))
+		return
+	}
+
+	revoked, err := database.RevokeDevice(ctx, target.ID, time.Now().UTC())
+	if err != nil {
+		out.Println(ui.StatusLine("ERR", fmt.Sprintf("Failed to revoke device: %v", err)))
+		return
+	}
+	if !revoked {
+		out.Println(ui.StatusLine("WARN", fmt.Sprintf("Device %s was already revoked.", target.ID)))
+		return
+	}
+	out.Println(ui.StatusLine("OK", fmt.Sprintf("Revoked device %s (%s). Backed-up photos preserved.", target.ID, target.Name)))
 }
 
 func runPairCode(ui *cliui.UI, args []string) error {
@@ -215,9 +439,52 @@ func runPairCode(ui *cliui.UI, args []string) error {
 	return nil
 }
 
+func runStatus(ui *cliui.UI, args []string) error {
+	cfg := config.LoadFromEnv()
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Data directory path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	absDataDir, err := cfg.ResolveDataDir()
+	if err != nil {
+		return err
+	}
+	database, err := db.Open(absDataDir)
+	if err != nil {
+		return err
+	}
+	defer database.Close()
+
+	ctx := context.Background()
+	serverID, err := database.GetServerID(ctx)
+	if err != nil {
+		return err
+	}
+	stats, err := database.GetServerStats(ctx)
+	if err != nil {
+		return err
+	}
+	devices, err := database.ListDevices(ctx)
+	if err != nil {
+		return err
+	}
+
+	fmt.Println(ui.RenderStatusReport(cliui.StatusSummary{
+		Version:    config.Version,
+		APIVersion: config.APIVersion,
+		ServerName: cfg.ServerName,
+		ServerID:   serverID,
+		DataDir:    absDataDir,
+		Stats:      stats,
+	}, devices))
+	return nil
+}
+
 func runDevices(ui *cliui.UI, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: click-server devices <list|revoke> [args]")
+		return errors.New("usage: click-server devices <list|revoke|remove> [args]")
 	}
 
 	cfg := config.LoadFromEnv()
@@ -245,14 +512,14 @@ func runDevices(ui *cliui.UI, args []string) error {
 		fmt.Println(ui.RenderDevicesTable(devices))
 		return nil
 
-	case "revoke":
-		fs := flag.NewFlagSet("devices revoke", flag.ContinueOnError)
+	case "revoke", "remove":
+		fs := flag.NewFlagSet("devices "+args[0], flag.ContinueOnError)
 		fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Data directory path")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
 		if fs.NArg() < 1 {
-			return errors.New("usage: click-server devices revoke <deviceId>")
+			return fmt.Errorf("usage: click-server devices %s <deviceId>", args[0])
 		}
 		deviceID := fs.Arg(0)
 
@@ -273,11 +540,11 @@ func runDevices(ui *cliui.UI, args []string) error {
 		if !revoked {
 			return fmt.Errorf("device %q not found or already revoked", deviceID)
 		}
-		fmt.Println(ui.StatusLine("OK", fmt.Sprintf("Revoked device %s.", deviceID)))
+		fmt.Println(ui.StatusLine("OK", fmt.Sprintf("Revoked device %s. Backed-up photos preserved on disk.", deviceID)))
 		return nil
 
 	default:
-		return fmt.Errorf("unknown devices subcommand %q (expected list or revoke)", args[0])
+		return fmt.Errorf("unknown devices subcommand %q (expected list, revoke, or remove)", args[0])
 	}
 }
 

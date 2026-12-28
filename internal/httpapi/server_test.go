@@ -443,3 +443,83 @@ func TestChecksumMismatchCleansStagingAndLeavesPhotosEmpty(t *testing.T) {
 		t.Fatalf("expected REJECTED upload status, got %+v", getResp)
 	}
 }
+
+func TestUnpairDevicePreservesPhotos(t *testing.T) {
+	env := newTestEnv(t)
+	deviceID, token := env.pairTestDevice(t, "Pixel 9 Pro")
+
+	photoBytes := []byte("UNPAIR_PRESERVE_TEST_BYTES_1234567890")
+	sum := sha256.Sum256(photoBytes)
+	expectedSHA := hex.EncodeToString(sum[:])
+
+	initRec := env.doJSON(t, http.MethodPost, "/api/v1/uploads/initiate", token, map[string]any{
+		"clientPhotoId": "photo_unpair_001",
+		"sha256":        expectedSHA,
+		"sizeBytes":     len(photoBytes),
+		"contentType":   "image/jpeg",
+		"capturedAt":    "2026-12-28T11:20:00Z",
+	})
+	if initRec.Code != http.StatusCreated {
+		t.Fatalf("initiate failed: %d %s", initRec.Code, initRec.Body.String())
+	}
+	var initResp struct {
+		UploadID string `json:"uploadId"`
+	}
+	if err := json.Unmarshal(initRec.Body.Bytes(), &initResp); err != nil {
+		t.Fatalf("unmarshal initiate: %v", err)
+	}
+
+	putReq := httptest.NewRequest(http.MethodPut, "/api/v1/uploads/"+initResp.UploadID+"/content", bytes.NewReader(photoBytes))
+	putReq.Header.Set("Authorization", "Bearer "+token)
+	putReq.Header.Set("Content-Type", "image/jpeg")
+	putReq.Header.Set("X-Content-SHA256", expectedSHA)
+	putRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT content failed: %d %s", putRec.Code, putRec.Body.String())
+	}
+
+	// Verify per-device and server stats before unpair.
+	devicesBefore, err := env.db.ListDevices(context.Background())
+	if err != nil || len(devicesBefore) != 1 {
+		t.Fatalf("ListDevices before unpair: len=%d err=%v", len(devicesBefore), err)
+	}
+	if devicesBefore[0].PhotoCount != 1 || devicesBefore[0].TotalBytes != int64(len(photoBytes)) {
+		t.Fatalf("unexpected device stats before unpair: %+v", devicesBefore[0])
+	}
+
+	// Call POST /api/v1/devices/unpair.
+	unpairRec := env.doJSON(t, http.MethodPost, "/api/v1/devices/unpair", token, nil)
+	if unpairRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on unpair, got %d: %s", unpairRec.Code, unpairRec.Body.String())
+	}
+	var unpairResp struct {
+		Unpaired bool   `json:"unpaired"`
+		DeviceID string `json:"deviceId"`
+	}
+	if err := json.Unmarshal(unpairRec.Body.Bytes(), &unpairResp); err != nil {
+		t.Fatalf("unmarshal unpair response: %v", err)
+	}
+	if !unpairResp.Unpaired || unpairResp.DeviceID != deviceID {
+		t.Fatalf("unexpected unpair response: %+v", unpairResp)
+	}
+
+	// Subsequent authenticated calls must immediately fail with 401.
+	meRec := env.doJSON(t, http.MethodGet, "/api/v1/devices/me", token, nil)
+	if meRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after unpair, got %d", meRec.Code)
+	}
+
+	// Stored file and server stats remain intact.
+	matches, err := filepath.Glob(filepath.Join(env.dataDir, "photos", "2026", "12", "*.jpg"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected 1 preserved photo on disk, got %v (err=%v)", matches, err)
+	}
+	stats, err := env.db.GetServerStats(context.Background())
+	if err != nil {
+		t.Fatalf("GetServerStats: %v", err)
+	}
+	if stats.ActiveDevices != 0 || stats.RevokedDevices != 1 || stats.TotalPhotos != 1 || stats.TotalStoredBytes != int64(len(photoBytes)) {
+		t.Fatalf("unexpected stats after unpair: %+v", stats)
+	}
+}

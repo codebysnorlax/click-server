@@ -66,6 +66,7 @@ func (s *Server) routes() {
 
 	s.mux.Handle("GET /api/v1/devices/me", withAuth(s.handleDeviceMe))
 	s.mux.Handle("POST /api/v1/devices/rotate-token", withAuth(s.handleRotateToken))
+	s.mux.Handle("POST /api/v1/devices/unpair", withAuth(s.handleUnpair))
 	s.mux.Handle("POST /api/v1/uploads/initiate", withAuth(s.handleInitiateUpload))
 	s.mux.Handle("PUT /api/v1/uploads/{uploadId}/content", withAuth(s.handleUploadContent))
 	s.mux.Handle("GET /api/v1/uploads/{uploadId}", withAuth(s.handleGetUpload))
@@ -230,6 +231,33 @@ func (s *Server) handleRotateToken(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deviceToken": newToken,
 		"rotatedAt":   now.Format(time.RFC3339),
+	})
+}
+
+func (s *Server) handleUnpair(w http.ResponseWriter, r *http.Request) {
+	dev, ok := auth.DeviceFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "Invalid or revoked device token.")
+		return
+	}
+
+	revoked, err := s.db.RevokeDevice(r.Context(), dev.ID, time.Now().UTC())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to unpair device.")
+		return
+	}
+	if !revoked {
+		writeError(w, http.StatusUnauthorized, "Invalid or revoked device token.")
+		return
+	}
+
+	if sr, ok := w.(*statusRecorder); ok {
+		sr.detail = fmt.Sprintf("unpaired %s (%s)", dev.ID, dev.Name)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"unpaired": true,
+		"deviceId": dev.ID,
 	})
 }
 

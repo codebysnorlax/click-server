@@ -570,13 +570,56 @@ func (u *UI) RenderPairCodeBox(code string, expiresAt time.Time, endpoints Endpo
 		Render(content)
 }
 
-// RenderDevicesTable renders a clean aligned table of paired devices.
+// StatusSummary holds data rendered by `click-server status` and live stats view.
+type StatusSummary struct {
+	Version    string
+	APIVersion string
+	ServerName string
+	ServerID   string
+	DataDir    string
+	Stats      db.ServerStats
+}
+
+// HasInteractiveStdin reports whether stdin is connected to an interactive terminal.
+func HasInteractiveStdin() bool {
+	fi, err := os.Stdin.Stat()
+	return err == nil && (fi.Mode()&os.ModeCharDevice) != 0
+}
+
+// FormatBytes returns a human-readable storage string (e.g. 3.8 MB).
+func FormatBytes(bytes int64) string {
+	if bytes <= 0 {
+		return "0 B"
+	}
+	units := []string{"B", "KB", "MB", "GB", "TB"}
+	val := float64(bytes)
+	unitIdx := 0
+	for val >= 1024 && unitIdx < len(units)-1 {
+		val /= 1024
+		unitIdx++
+	}
+	if unitIdx == 0 {
+		return fmt.Sprintf("%d B", bytes)
+	}
+	return fmt.Sprintf("%.1f %s", val, units[unitIdx])
+}
+
+// RenderControlsBar formats the live interactive controls hint shown under the startup panel.
+func (u *UI) RenderControlsBar() string {
+	text := "Controls: [p] New Pair QR  [d] Devices  [s] Stats  [r] Revoke Device  [c] Redraw  [q] Quit"
+	if !u.isTTY {
+		return text
+	}
+	return u.renderer.NewStyle().Foreground(lipgloss.Color("250")).Render(text)
+}
+
+// RenderDevicesTable renders a clean aligned table of paired devices and storage totals.
 func (u *UI) RenderDevicesTable(devices []db.Device) string {
 	if len(devices) == 0 {
 		return u.StatusLine("INFO", "No paired devices found.")
 	}
 
-	headers := []string{"DEVICE ID", "NAME", "STATUS", "LAST SEEN", "PAIRED AT"}
+	headers := []string{"DEVICE ID", "NAME", "STATUS", "PHOTOS", "STORAGE", "LAST SEEN", "PAIRED AT"}
 	rows := make([][]string, 0, len(devices))
 	for _, d := range devices {
 		status := "ACTIVE"
@@ -585,8 +628,10 @@ func (u *UI) RenderDevicesTable(devices []db.Device) string {
 		}
 		rows = append(rows, []string{
 			d.ID,
-			truncate(d.Name, 24),
+			truncate(d.Name, 22),
 			status,
+			fmt.Sprintf("%d", d.PhotoCount),
+			FormatBytes(d.TotalBytes),
 			formatTimestamp(d.LastSeenAt),
 			formatTimestamp(d.CreatedAt),
 		})
@@ -616,6 +661,54 @@ func (u *UI) RenderDevicesTable(devices []db.Device) string {
 	}
 
 	return strings.Join(out, "\n")
+}
+
+// RenderStatusReport renders server info, backup storage stats, and per-device breakdown.
+func (u *UI) RenderStatusReport(s StatusSummary, devices []db.Device) string {
+	deviceTable := u.RenderDevicesTable(devices)
+
+	if !u.isTTY {
+		var b strings.Builder
+		fmt.Fprintf(&b, "=== CLICK SERVER STATUS (%s) ===\n", s.Version)
+		fmt.Fprintf(&b, "Server Name     : %s\n", s.ServerName)
+		fmt.Fprintf(&b, "Server ID       : %s\n", s.ServerID)
+		fmt.Fprintf(&b, "API Version     : %s\n", s.APIVersion)
+		fmt.Fprintf(&b, "Data Dir        : %s\n", s.DataDir)
+		fmt.Fprintf(&b, "Active Devices  : %d\n", s.Stats.ActiveDevices)
+		fmt.Fprintf(&b, "Revoked Devices : %d\n", s.Stats.RevokedDevices)
+		fmt.Fprintf(&b, "Photos Stored   : %d\n", s.Stats.TotalPhotos)
+		fmt.Fprintf(&b, "Storage Used    : %s (%d bytes)\n\n", FormatBytes(s.Stats.TotalStoredBytes), s.Stats.TotalStoredBytes)
+		fmt.Fprintf(&b, "%s", deviceTable)
+		return b.String()
+	}
+
+	sectionStyle := u.renderer.NewStyle().Bold(true).Foreground(lipgloss.Color("110"))
+	labelStyle := u.renderer.NewStyle().Width(17).Foreground(lipgloss.Color("246"))
+	valStyle := u.renderer.NewStyle().Foreground(lipgloss.Color("252"))
+	accentStyle := u.renderer.NewStyle().Bold(true).Foreground(lipgloss.Color("114"))
+
+	lines := []string{
+		sectionStyle.Render(fmt.Sprintf("SERVER STATUS (%s)", s.Version)),
+		labelStyle.Render("Server Name") + valStyle.Render(s.ServerName),
+		labelStyle.Render("Server ID") + valStyle.Render(s.ServerID),
+		labelStyle.Render("API Version") + valStyle.Render(s.APIVersion),
+		labelStyle.Render("Data Dir") + valStyle.Render(s.DataDir),
+		"",
+		sectionStyle.Render("BACKUP STORAGE"),
+		labelStyle.Render("Active Devices") + accentStyle.Render(fmt.Sprintf("%d", s.Stats.ActiveDevices)),
+		labelStyle.Render("Revoked Devices") + valStyle.Render(fmt.Sprintf("%d", s.Stats.RevokedDevices)),
+		labelStyle.Render("Photos Stored") + accentStyle.Render(fmt.Sprintf("%d", s.Stats.TotalPhotos)),
+		labelStyle.Render("Storage Used") + accentStyle.Render(FormatBytes(s.Stats.TotalStoredBytes)),
+		"",
+		sectionStyle.Render("DEVICES"),
+		deviceTable,
+	}
+
+	return u.renderer.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("240")).
+		Padding(1, 2).
+		Render(strings.Join(lines, "\n"))
 }
 
 // StatusLine formats a tagged status line (e.g. READY, OK, WARN, ERR).

@@ -1,10 +1,13 @@
 package cliui
 
 import (
+	"database/sql"
 	"encoding/json"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"click-server/internal/db"
 )
 
 func TestExcludedInterfaces(t *testing.T) {
@@ -112,5 +115,63 @@ func TestBuildPairingQRPayloadAndRenderMatrix(t *testing.T) {
 	// so it can only contain ' ' or '▄'.
 	if strings.ContainsAny(rows[0], "█▀") {
 		t.Fatalf("top row violated 1-module top quiet zone: %q", rows[0])
+	}
+}
+
+func TestFormatBytesAndStatusUI(t *testing.T) {
+	if got := FormatBytes(0); got != "0 B" {
+		t.Fatalf("FormatBytes(0) = %q", got)
+	}
+	if got := FormatBytes(1536); got != "1.5 KB" {
+		t.Fatalf("FormatBytes(1536) = %q", got)
+	}
+	if got := FormatBytes(4 * 1024 * 1024); got != "4.0 MB" {
+		t.Fatalf("FormatBytes(4MB) = %q", got)
+	}
+
+	u := &UI{isTTY: false}
+	devices := []db.Device{
+		{
+			ID:         "dev_abc123",
+			Name:       "Pixel 9",
+			CreatedAt:  "2026-12-28T10:00:00Z",
+			LastSeenAt: "2026-12-28T10:05:00Z",
+			PhotoCount: 12,
+			TotalBytes: 25 * 1024 * 1024,
+		},
+		{
+			ID:         "dev_old999",
+			Name:       "Old Phone",
+			CreatedAt:  "2026-12-20T10:00:00Z",
+			LastSeenAt: "2026-12-21T10:00:00Z",
+			RevokedAt:  sql.NullString{String: "2026-12-22T00:00:00Z", Valid: true},
+			PhotoCount: 3,
+			TotalBytes: 6 * 1024 * 1024,
+		},
+	}
+
+	report := u.RenderStatusReport(StatusSummary{
+		Version:    "v1.0.4",
+		APIVersion: "v1",
+		ServerName: "Test Server",
+		ServerID:   "srv_test",
+		DataDir:    "/tmp/data",
+		Stats: db.ServerStats{
+			ActiveDevices:    1,
+			RevokedDevices:   1,
+			TotalPhotos:      15,
+			TotalStoredBytes: 31 * 1024 * 1024,
+		},
+	}, devices)
+
+	for _, want := range []string{"PHOTOS", "STORAGE", "Pixel 9", "25.0 MB", "REVOKED", "Photos Stored   : 15", "31.0 MB"} {
+		if !strings.Contains(report, want) {
+			t.Fatalf("expected status report to contain %q, got:\n%s", want, report)
+		}
+	}
+
+	controls := u.RenderControlsBar()
+	if !strings.Contains(controls, "[p] New Pair QR") || !strings.Contains(controls, "[q] Quit") {
+		t.Fatalf("unexpected controls bar: %q", controls)
 	}
 }
