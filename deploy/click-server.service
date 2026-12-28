@@ -1,0 +1,26 @@
+[Unit]
+Description=Click Self-Hosted Photo Backup Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=click
+Group=click
+WorkingDirectory=/var/lib/click
+ExecStart=/usr/local/bin/click-server serve --addr :8080 --data-dir /var/lib/click/data
+Restart=on-failure
+RestartSec=5s
+
+Environment=CLICK_SERVER_NAME=Click Ubuntu Server
+Environment=CLICK_MAX_UPLOAD_MB=50
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/click
+
+[Install]
+WantedBy=multi-user.target
