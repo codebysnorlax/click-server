@@ -29,6 +29,7 @@ On first run, `click-server serve` prints your LAN/Tailscale URLs, a one-time `X
 ## Related Repository
 
 - **Mobile Client**: [Click Frontend](https://github.com/codebysnorlax/click-frontend) — Expo/React Native Android camera client with private storage and verified backup.
+  - [Download Latest Android APK](https://github.com/codebysnorlax/click-frontend/releases/latest)
   - [How to Connect the Phone App to Click Server](https://github.com/codebysnorlax/click-frontend/blob/main/docs/connecting-to-server.md)
   - [Frontend Installation and APK Builds](https://github.com/codebysnorlax/click-frontend/blob/main/docs/installation.md)
 
