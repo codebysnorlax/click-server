@@ -1090,3 +1090,160 @@ func TestHeartbeatRequestsUseInlineUpdaterAndErrorsLogNormally(t *testing.T) {
 		t.Fatalf("expected 401 status in log output, got:\n%q", outAfterErr)
 	}
 }
+
+func (e *testEnv) pairTestDeviceWithUID(t *testing.T, name, deviceUID string) (deviceID, token, storageDir string, reconnected bool) {
+	t.Helper()
+	code := e.createPairingCode(t, 10*time.Minute)
+	rec := e.doJSON(t, http.MethodPost, "/api/v1/devices/pair", "", map[string]string{
+		"pairingCode": code,
+		"deviceName":  name,
+		"deviceUid":   deviceUID,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pair with UID failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		DeviceID    string `json:"deviceId"`
+		DeviceToken string `json:"deviceToken"`
+		StorageDir  string `json:"storageDir"`
+		Reconnected bool   `json:"reconnected"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal pairWithUID response: %v", err)
+	}
+	return resp.DeviceID, resp.DeviceToken, resp.StorageDir, resp.Reconnected
+}
+
+func TestSameDeviceRevokeAndReconnectReusesSameFolder(t *testing.T) {
+	env := newTestEnv(t)
+
+	const uidAlpha = "and_alpha_1111222233334444"
+	const uidBeta = "and_beta_5555666677778888"
+
+	dev1, token1, folder1, re1 := env.pairTestDeviceWithUID(t, "Pixel 8", uidAlpha)
+	if re1 {
+		t.Fatalf("expected initial pair reconnected=false")
+	}
+	env.uploadTestPhoto(t, token1, "p1", "2026-12-28T20:00:00Z", []byte("DEV1_PHOTO_BEFORE_REVOKE"))
+
+	// Different device with the exact same display name must get a different folder.
+	dev2, token2, folder2, _ := env.pairTestDeviceWithUID(t, "Pixel 8", uidBeta)
+	if dev1 == dev2 || folder1 == folder2 {
+		t.Fatalf("expected distinct device IDs and folders for different devices: dev1=%s(%s), dev2=%s(%s)", dev1, folder1, dev2, folder2)
+	}
+	env.uploadTestPhoto(t, token2, "p1", "2026-12-28T20:01:00Z", []byte("DEV2_PHOTO_ISOLATED"))
+
+	// Revoke Device 1 on the server.
+	revoked, err := env.db.RevokeDevice(context.Background(), dev1, time.Now().UTC())
+	if err != nil || !revoked {
+		t.Fatalf("RevokeDevice failed: revoked=%v err=%v", revoked, err)
+	}
+	if rec := env.doJSON(t, http.MethodGet, "/api/v1/devices/me", token1, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for revoked token1, got %d", rec.Code)
+	}
+
+	// Same physical Device 1 re-pairs -> MUST reuse exact same deviceId & folder, with new token.
+	reDev1, newToken1, reFolder1, re2 := env.pairTestDeviceWithUID(t, "Pixel 8", uidAlpha)
+	if !re2 || reDev1 != dev1 || reFolder1 != folder1 {
+		t.Fatalf("expected re-pair to reuse dev=%s folder=%s reconnected=true, got dev=%s folder=%s reconnected=%v",
+			dev1, folder1, reDev1, reFolder1, re2)
+	}
+	if newToken1 == token1 {
+		t.Fatalf("expected brand-new deviceToken on reconnect")
+	}
+	if rec := env.doJSON(t, http.MethodGet, "/api/v1/devices/me", token1, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("old token1 must stay rejected after reconnect, got %d", rec.Code)
+	}
+
+	// New upload from re-paired Device 1 lands in the exact same folder alongside p1.
+	env.uploadTestPhoto(t, newToken1, "p2", "2026-12-28T20:05:00Z", []byte("DEV1_PHOTO_AFTER_REVOKE"))
+
+	dev1Photos, err := filepath.Glob(filepath.Join(env.dataDir, "photos", folder1, "2026", "12", "*.jpg"))
+	if err != nil || len(dev1Photos) != 2 {
+		t.Fatalf("expected 2 photos in same folder %s, got %d (%v, err=%v)", folder1, len(dev1Photos), dev1Photos, err)
+	}
+	dev2Photos, err := filepath.Glob(filepath.Join(env.dataDir, "photos", folder2, "2026", "12", "*.jpg"))
+	if err != nil || len(dev2Photos) != 1 {
+		t.Fatalf("expected 1 photo in folder2 %s, got %d (%v, err=%v)", folder2, len(dev2Photos), dev2Photos, err)
+	}
+
+	// Only 2 top-level device folders inside photos/ (zero extra folder created).
+	photoDirs, err := os.ReadDir(filepath.Join(env.dataDir, "photos"))
+	if err != nil || len(photoDirs) != 2 {
+		t.Fatalf("expected exactly 2 folders in photos/, got %d", len(photoDirs))
+	}
+
+	// ListDevices shows 2 clean active entries (no duplicate revoked row for dev1).
+	devs, err := env.db.ListDevices(context.Background())
+	if err != nil || len(devs) != 2 {
+		t.Fatalf("expected 2 device rows total, got %d (err=%v)", len(devs), err)
+	}
+	for _, d := range devs {
+		if d.RevokedAt.Valid {
+			t.Fatalf("expected zero revoked rows after dev1 reconnected, got %+v", d)
+		}
+	}
+
+	// Device 1 unpairs itself and re-pairs with a changed name -> still stays one unified folder (no split).
+	unpairRec := env.doJSON(t, http.MethodPost, "/api/v1/devices/unpair", newToken1, nil)
+	if unpairRec.Code != http.StatusOK {
+		t.Fatalf("unpair failed: %d %s", unpairRec.Code, unpairRec.Body.String())
+	}
+	reDev1Renamed, tok3, renamedFolder1, re3 := env.pairTestDeviceWithUID(t, "Pixel 8 Renamed", uidAlpha)
+	if !re3 || reDev1Renamed != dev1 {
+		t.Fatalf("expected same deviceId %s on rename reconnect, got %s (re=%v)", dev1, reDev1Renamed, re3)
+	}
+	env.uploadTestPhoto(t, tok3, "p3", "2026-12-28T20:10:00Z", []byte("DEV1_PHOTO_AFTER_UNPAIR_RENAME"))
+
+	if _, err := os.Stat(filepath.Join(env.dataDir, "photos", folder1)); !os.IsNotExist(err) {
+		t.Fatalf("expected old folder %s to be replaced by %s", folder1, renamedFolder1)
+	}
+	unifiedPhotos, err := filepath.Glob(filepath.Join(env.dataDir, "photos", renamedFolder1, "2026", "12", "*.jpg"))
+	if err != nil || len(unifiedPhotos) != 3 {
+		t.Fatalf("expected all 3 dev1 photos unified in %s, got %d (err=%v)", renamedFolder1, len(unifiedPhotos), err)
+	}
+
+	stats, err := env.db.GetServerStats(context.Background())
+	if err != nil {
+		t.Fatalf("GetServerStats: %v", err)
+	}
+	if stats.ActiveDevices != 2 || stats.RevokedDevices != 0 || stats.TotalPhotos != 4 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+}
+
+func TestPreUpgradeDeviceBindsClientIDOnMePingAndReusesFolder(t *testing.T) {
+	env := newTestEnv(t)
+
+	// Initial legacy pair without deviceUid.
+	devID, oldToken := env.pairTestDevice(t, "Legacy Pixel")
+	env.uploadTestPhoto(t, oldToken, "legacy_p1", "2026-12-28T21:00:00Z", []byte("PRE_UPGRADE_PHOTO"))
+
+	// Upgraded frontend sends X-Device-UID header on GET /api/v1/devices/me.
+	const uid = "and_preupgrade_bound_9999"
+	meReq := httptest.NewRequest(http.MethodGet, "/api/v1/devices/me", nil)
+	meReq.Header.Set("Authorization", "Bearer "+oldToken)
+	meReq.Header.Set("X-Device-UID", uid)
+	meRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(meRec, meReq)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("GET /devices/me failed: %d", meRec.Code)
+	}
+
+	// Revoke then re-pair with deviceUid -> must map straight back to devID and its existing folder.
+	revoked, err := env.db.RevokeDevice(context.Background(), devID, time.Now().UTC())
+	if err != nil || !revoked {
+		t.Fatalf("RevokeDevice failed: revoked=%v err=%v", revoked, err)
+	}
+
+	reDevID, newToken, storageDir, reconnected := env.pairTestDeviceWithUID(t, "Legacy Pixel", uid)
+	if !reconnected || reDevID != devID {
+		t.Fatalf("expected pre-upgrade bound device %s to reconnect, got %s (re=%v)", devID, reDevID, reconnected)
+	}
+
+	env.uploadTestPhoto(t, newToken, "post_p2", "2026-12-28T21:05:00Z", []byte("POST_UPGRADE_PHOTO"))
+	photos, err := filepath.Glob(filepath.Join(env.dataDir, "photos", storageDir, "2026", "12", "*.jpg"))
+	if err != nil || len(photos) != 2 {
+		t.Fatalf("expected 2 photos unified in %s, got %d (err=%v)", storageDir, len(photos), err)
+	}
+}

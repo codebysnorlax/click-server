@@ -153,6 +153,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 type pairRequest struct {
 	PairingCode string `json:"pairingCode"`
 	DeviceName  string `json:"deviceName"`
+	DeviceUID   string `json:"deviceUid"`
 }
 
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
@@ -179,6 +180,11 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		deviceName = "Android Device"
 	}
 
+	clientID := normalizeClientID(req.DeviceUID)
+	if clientID == "" {
+		clientID = normalizeClientID(r.Header.Get("X-Device-UID"))
+	}
+
 	deviceID, err := auth.GenerateDeviceID()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "Failed to generate device identifier.")
@@ -190,11 +196,32 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if clientID != "" {
+		existingID, found, findErr := s.db.FindDeviceIDByClientID(r.Context(), clientID)
+		if findErr != nil {
+			writeError(w, http.StatusInternalServerError, "Failed to look up device identity.")
+			return
+		}
+		if found {
+			dl := s.lockForDevice(existingID)
+			dl.Lock()
+			defer dl.Unlock()
+		}
+	}
+
 	now := time.Now().UTC()
 	codeHash := auth.SHA256Hex(normalizedCode)
 	tokenHash := auth.SHA256Hex(deviceToken)
 
-	err = s.db.ConsumePairingCodeAndCreateDevice(r.Context(), codeHash, now, deviceID, deviceName, tokenHash)
+	pairedDev, reconnected, err := s.db.ConsumePairingCodeAndCreateDevice(
+		r.Context(),
+		codeHash,
+		now,
+		deviceID,
+		deviceName,
+		clientID,
+		tokenHash,
+	)
 	if err != nil {
 		switch {
 		case errors.Is(err, db.ErrInvalidPairingCode):
@@ -209,28 +236,54 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var storageDir string
-	if createdDev, getErr := s.db.GetDeviceByID(r.Context(), deviceID); getErr == nil {
-		storageDir = createdDev.StorageDir
-	}
-
 	if sr, ok := w.(*statusRecorder); ok {
-		sr.detail = fmt.Sprintf("paired %s (%s)", deviceID, deviceName)
+		if reconnected {
+			sr.detail = fmt.Sprintf("re-paired %s (%s -> photos/%s)", pairedDev.ID, pairedDev.Name, pairedDev.StorageDir)
+		} else {
+			sr.detail = fmt.Sprintf("paired %s (%s)", pairedDev.ID, pairedDev.Name)
+		}
 	}
 
 	resp := map[string]any{
-		"deviceId":      deviceID,
+		"deviceId":      pairedDev.ID,
 		"serverId":      s.serverID,
 		"deviceToken":   deviceToken,
 		"serverName":    s.cfg.ServerName,
 		"serverVersion": config.Version,
 		"apiVersion":    config.APIVersion,
 		"pairedAt":      now.Format(time.RFC3339),
+		"reconnected":   reconnected,
 	}
-	if storageDir != "" {
-		resp["storageDir"] = storageDir
+	if pairedDev.StorageDir != "" {
+		resp["storageDir"] = pairedDev.StorageDir
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) maybeBindDeviceClientID(r *http.Request, dev *db.Device) {
+	if dev == nil || (dev.ClientID.Valid && strings.TrimSpace(dev.ClientID.String) != "") {
+		return
+	}
+	cid := normalizeClientID(r.Header.Get("X-Device-UID"))
+	if cid == "" {
+		return
+	}
+	_ = s.db.BindDeviceClientID(r.Context(), dev.ID, cid)
+}
+
+func normalizeClientID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < 8 || len(trimmed) > 128 {
+		return ""
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		isValid := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':'
+		if !isValid {
+			return ""
+		}
+	}
+	return trimmed
 }
 
 func (s *Server) handleDeviceMe(w http.ResponseWriter, r *http.Request) {
@@ -239,6 +292,8 @@ func (s *Server) handleDeviceMe(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "Invalid or revoked device token.")
 		return
 	}
+
+	s.maybeBindDeviceClientID(r, dev)
 
 	if sr, ok := w.(*statusRecorder); ok {
 		sr.detail = dev.Name
@@ -267,6 +322,8 @@ func (s *Server) handleUpdateDeviceMe(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "Invalid or revoked device token.")
 		return
 	}
+
+	s.maybeBindDeviceClientID(r, dev)
 
 	var req updateDeviceMeRequest
 	if err := decodeJSONBody(w, r, &req); err != nil {
