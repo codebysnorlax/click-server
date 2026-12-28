@@ -523,3 +523,101 @@ func TestUnpairDevicePreservesPhotos(t *testing.T) {
 		t.Fatalf("unexpected stats after unpair: %+v", stats)
 	}
 }
+
+func TestManualFileDeleteUpdatesStatsAndDevices(t *testing.T) {
+	env := newTestEnv(t)
+	_, token := env.pairTestDevice(t, "Pixel 9")
+
+	photoBytes := []byte("MANUAL_DELETE_RECONCILE_BYTES_123456789")
+	sum := sha256.Sum256(photoBytes)
+	expectedSHA := hex.EncodeToString(sum[:])
+
+	initRec := env.doJSON(t, http.MethodPost, "/api/v1/uploads/initiate", token, map[string]any{
+		"clientPhotoId": "photo_manual_delete_001",
+		"sha256":        expectedSHA,
+		"sizeBytes":     len(photoBytes),
+		"contentType":   "image/jpeg",
+		"capturedAt":    "2026-12-28T14:00:00Z",
+	})
+	if initRec.Code != http.StatusCreated {
+		t.Fatalf("initiate failed: %d %s", initRec.Code, initRec.Body.String())
+	}
+	var initResp struct {
+		UploadID string `json:"uploadId"`
+	}
+	if err := json.Unmarshal(initRec.Body.Bytes(), &initResp); err != nil {
+		t.Fatalf("unmarshal initiate: %v", err)
+	}
+
+	putReq := httptest.NewRequest(http.MethodPut, "/api/v1/uploads/"+initResp.UploadID+"/content", bytes.NewReader(photoBytes))
+	putReq.Header.Set("Authorization", "Bearer "+token)
+	putReq.Header.Set("Content-Type", "image/jpeg")
+	putReq.Header.Set("X-Content-SHA256", expectedSHA)
+	putRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT content failed: %d %s", putRec.Code, putRec.Body.String())
+	}
+
+	matches, err := filepath.Glob(filepath.Join(env.dataDir, "photos", "2026", "12", "*.jpg"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected 1 stored photo on disk, got %v (err=%v)", matches, err)
+	}
+
+	// Manually delete the stored photo from disk.
+	if err := os.Remove(matches[0]); err != nil {
+		t.Fatalf("remove stored photo: %v", err)
+	}
+
+	// Both GetServerStats and ListDevices should immediately reflect 0 stored photos and 0 bytes.
+	stats, err := env.db.GetServerStats(context.Background())
+	if err != nil {
+		t.Fatalf("GetServerStats after file delete: %v", err)
+	}
+	if stats.TotalPhotos != 0 || stats.TotalStoredBytes != 0 {
+		t.Fatalf("expected 0 photos and 0 bytes after delete, got %+v", stats)
+	}
+
+	devices, err := env.db.ListDevices(context.Background())
+	if err != nil || len(devices) != 1 {
+		t.Fatalf("ListDevices after file delete: len=%d err=%v", len(devices), err)
+	}
+	if devices[0].PhotoCount != 0 || devices[0].TotalBytes != 0 {
+		t.Fatalf("expected device counts 0 after delete, got %+v", devices[0])
+	}
+
+	// GET /uploads/{id} should report non-durable DELETED status rather than stale SERVER_VERIFIED.
+	getRec := env.doJSON(t, http.MethodGet, "/api/v1/uploads/"+initResp.UploadID, token, nil)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET upload, got %d", getRec.Code)
+	}
+	var getResp struct {
+		Status  string `json:"status"`
+		Durable bool   `json:"durable"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &getResp); err != nil {
+		t.Fatalf("unmarshal GET upload: %v", err)
+	}
+	if getResp.Status != "DELETED" || getResp.Durable {
+		t.Fatalf("expected DELETED non-durable status after file delete, got %+v", getResp)
+	}
+
+	// Re-uploading the same photo restores it on disk and updates counts back to 1.
+	rePutReq := httptest.NewRequest(http.MethodPut, "/api/v1/uploads/"+initResp.UploadID+"/content", bytes.NewReader(photoBytes))
+	rePutReq.Header.Set("Authorization", "Bearer "+token)
+	rePutReq.Header.Set("Content-Type", "image/jpeg")
+	rePutReq.Header.Set("X-Content-SHA256", expectedSHA)
+	rePutRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(rePutRec, rePutReq)
+	if rePutRec.Code != http.StatusOK {
+		t.Fatalf("re-upload PUT content failed: %d %s", rePutRec.Code, rePutRec.Body.String())
+	}
+
+	statsAfter, err := env.db.GetServerStats(context.Background())
+	if err != nil {
+		t.Fatalf("GetServerStats after re-upload: %v", err)
+	}
+	if statsAfter.TotalPhotos != 1 || statsAfter.TotalStoredBytes != int64(len(photoBytes)) {
+		t.Fatalf("expected 1 photo restored after re-upload, got %+v", statsAfter)
+	}
+}

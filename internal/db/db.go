@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -64,7 +65,8 @@ type Upload struct {
 
 // DB wraps the SQLite database connection.
 type DB struct {
-	sql *sql.DB
+	sql     *sql.DB
+	dataDir string
 }
 
 // Open opens (or creates) the SQLite database at <dataDir>/click.db and runs migrations.
@@ -95,7 +97,7 @@ func Open(dataDir string) (*DB, error) {
 		}
 	}
 
-	d := &DB{sql: sqlDB}
+	d := &DB{sql: sqlDB, dataDir: dataDir}
 	if err := d.migrate(context.Background()); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
@@ -331,8 +333,100 @@ func (d *DB) RotateDeviceToken(ctx context.Context, deviceID, newTokenHash strin
 	return nil
 }
 
+func fileExistsOnDisk(dataDir, rawPath string) bool {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return false
+	}
+	if !filepath.IsAbs(p) && dataDir != "" {
+		p = filepath.Join(dataDir, p)
+	}
+	info, err := os.Stat(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if err == nil && info.IsDir() {
+		return false
+	}
+	return true
+}
+
+// ReconcileMissingFiles marks SERVER_VERIFIED uploads whose stored photo files were
+// manually removed from disk as DELETED so device/storage counts stay accurate.
+func (d *DB) ReconcileMissingFiles(ctx context.Context) (int64, error) {
+	rows, err := d.sql.QueryContext(
+		ctx,
+		`SELECT upload_id, final_path FROM uploads WHERE status = 'SERVER_VERIFIED' AND durable = 1`,
+	)
+	if err != nil {
+		return 0, err
+	}
+
+	var missingIDs []string
+	for rows.Next() {
+		var (
+			uploadID  string
+			finalPath sql.NullString
+		)
+		if err := rows.Scan(&uploadID, &finalPath); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		if !finalPath.Valid || !fileExistsOnDisk(d.dataDir, finalPath.String) {
+			missingIDs = append(missingIDs, uploadID)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	_ = rows.Close()
+
+	if len(missingIDs) == 0 {
+		return 0, nil
+	}
+
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var updatedCount int64
+	for _, id := range missingIDs {
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE uploads
+			 SET status = 'DELETED',
+			     durable = 0,
+			     error_message = 'Photo file missing from server storage.',
+			     updated_at = ?
+			 WHERE upload_id = ? AND status = 'SERVER_VERIFIED' AND durable = 1`,
+			nowStr,
+			id,
+		)
+		if err != nil {
+			return 0, err
+		}
+		n, _ := res.RowsAffected()
+		updatedCount += n
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return updatedCount, nil
+}
+
 // ListDevices returns all paired devices with verified backup counts and byte totals.
 func (d *DB) ListDevices(ctx context.Context) ([]Device, error) {
+	if _, err := d.ReconcileMissingFiles(ctx); err != nil {
+		return nil, err
+	}
+
 	rows, err := d.sql.QueryContext(
 		ctx,
 		`SELECT
@@ -379,6 +473,10 @@ func (d *DB) ListDevices(ctx context.Context) ([]Device, error) {
 
 // GetServerStats returns aggregate counts of active/revoked devices and verified stored photos/bytes.
 func (d *DB) GetServerStats(ctx context.Context) (ServerStats, error) {
+	if _, err := d.ReconcileMissingFiles(ctx); err != nil {
+		return ServerStats{}, err
+	}
+
 	var stats ServerStats
 	if err := d.sql.QueryRowContext(
 		ctx,
@@ -446,19 +544,39 @@ func (d *DB) InitiateUpload(ctx context.Context, p InitiateUploadParams) (upload
 	}()
 
 	var (
-		existingID     string
-		existingSHA256 string
-		existingStatus string
+		existingID        string
+		existingSHA256    string
+		existingStatus    string
+		existingFinalPath sql.NullString
 	)
 	err = tx.QueryRowContext(
 		ctx,
-		`SELECT upload_id, expected_sha256, status FROM uploads WHERE device_id = ? AND client_photo_id = ?`,
+		`SELECT upload_id, expected_sha256, status, final_path FROM uploads WHERE device_id = ? AND client_photo_id = ?`,
 		p.DeviceID,
 		p.ClientPhotoID,
-	).Scan(&existingID, &existingSHA256, &existingStatus)
+	).Scan(&existingID, &existingSHA256, &existingStatus, &existingFinalPath)
 	if err == nil {
 		if existingSHA256 != p.ExpectedSHA256 {
 			return "", "", false, ErrUploadConflict
+		}
+		if existingStatus == "SERVER_VERIFIED" && (!existingFinalPath.Valid || !fileExistsOnDisk(d.dataDir, existingFinalPath.String)) {
+			nowStr := p.Now.UTC().Format(time.RFC3339)
+			_, _ = tx.ExecContext(
+				ctx,
+				`UPDATE uploads
+				 SET status = 'DELETED',
+				     durable = 0,
+				     error_message = 'Photo file missing from server storage.',
+				     updated_at = ?
+				 WHERE upload_id = ? AND device_id = ?`,
+				nowStr,
+				existingID,
+				p.DeviceID,
+			)
+			if err := tx.Commit(); err != nil {
+				return "", "", false, err
+			}
+			return existingID, "DELETED", false, nil
 		}
 		return existingID, existingStatus, false, nil
 	}
@@ -557,6 +675,34 @@ func (d *DB) MarkUploadVerified(
 		verifiedSHA256,
 		actualSize,
 		finalPath,
+		nowStr,
+		uploadID,
+		deviceID,
+	)
+	if err != nil {
+		return err
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
+		return ErrUploadNotFound
+	}
+	return nil
+}
+
+// MarkUploadDeleted updates an upload record to DELETED when its stored file is missing on disk.
+func (d *DB) MarkUploadDeleted(ctx context.Context, deviceID, uploadID string, now time.Time) error {
+	nowStr := now.UTC().Format(time.RFC3339)
+	res, err := d.sql.ExecContext(
+		ctx,
+		`UPDATE uploads
+		 SET status = 'DELETED',
+		     durable = 0,
+		     error_message = 'Photo file missing from server storage.',
+		     updated_at = ?
+		 WHERE upload_id = ? AND device_id = ?`,
 		nowStr,
 		uploadID,
 		deviceID,

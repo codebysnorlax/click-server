@@ -477,6 +477,19 @@ func (s *Server) handleGetUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	errMsg := ""
+	if u.ErrorMessage.Valid {
+		errMsg = u.ErrorMessage.String
+	}
+
+	if u.Status == "SERVER_VERIFIED" && (!u.FinalPath.Valid || !storage.FileExists(u.FinalPath.String)) {
+		now := time.Now().UTC()
+		_ = s.db.MarkUploadDeleted(r.Context(), dev.ID, u.UploadID, now)
+		u.Status = "DELETED"
+		u.Durable = false
+		errMsg = "Photo file missing from server storage."
+	}
+
 	resp := map[string]any{
 		"uploadId": u.UploadID,
 		"status":   u.Status,
@@ -485,8 +498,8 @@ func (s *Server) handleGetUpload(w http.ResponseWriter, r *http.Request) {
 	if u.VerifiedSHA256.Valid && u.VerifiedSHA256.String != "" {
 		resp["verifiedSha256"] = u.VerifiedSHA256.String
 	}
-	if u.ErrorMessage.Valid && u.ErrorMessage.String != "" {
-		resp["error"] = u.ErrorMessage.String
+	if errMsg != "" {
+		resp["error"] = errMsg
 	}
 
 	writeJSON(w, http.StatusOK, resp)
