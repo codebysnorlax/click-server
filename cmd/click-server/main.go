@@ -200,7 +200,7 @@ func runServe(ui *cliui.UI, args []string) error {
 
 	quitCh := make(chan struct{}, 1)
 	if interactive {
-		go runInteractiveControls(ui, cfg, database, out, serverID, quitCh, printStartupBanner)
+		go runInteractiveControls(ui, cfg, database, out, serverID, absDataDir, quitCh, printStartupBanner)
 	}
 
 	gracefulShutdown := func(reason string) error {
@@ -235,6 +235,7 @@ func runInteractiveControls(
 	database *db.DB,
 	out *syncWriter,
 	serverID string,
+	absDataDir string,
 	quitCh chan<- struct{},
 	printStartupBanner func(code string, expiresAt time.Time, activeCount int),
 ) {
@@ -291,7 +292,7 @@ func runInteractiveControls(
 				APIVersion: config.APIVersion,
 				ServerName: cfg.ServerName,
 				ServerID:   serverID,
-				DataDir:    cfg.DataDir,
+				DataDir:    absDataDir,
 				Stats:      stats,
 			}, devices))
 			out.Println(ui.RenderControlsBar())
