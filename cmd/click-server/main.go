@@ -30,7 +30,7 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		err = runServe(ui, os.Args[2:])
-	case "pair-code":
+	case "pair", "pair-code":
 		err = runPairCode(ui, os.Args[2:])
 	case "devices":
 		err = runDevices(ui, os.Args[2:])
@@ -52,8 +52,9 @@ func main() {
 func printUsage(ui *cliui.UI) {
 	fmt.Printf("CLICK SERVER (%s)\n\n", config.Version)
 	fmt.Println("Usage:")
-	fmt.Println("  click-server serve [--addr :8080] [--data-dir ./data] [--pair]")
-	fmt.Println("  click-server pair-code [--ttl 10m] [--data-dir ./data] [--addr :8080]")
+	fmt.Println("  click-server serve [--addr :8080] [--data-dir ./data] [--pair] [--public-url https://...]")
+	fmt.Println("  click-server pair [--ttl 10m] [--data-dir ./data] [--addr :8080] [--public-url https://...]")
+	fmt.Println("  click-server pair-code [--ttl 10m] [--data-dir ./data] [--addr :8080] [--public-url https://...]")
 	fmt.Println("  click-server devices list [--data-dir ./data]")
 	fmt.Println("  click-server devices revoke <deviceId> [--data-dir ./data]")
 	fmt.Println()
@@ -61,6 +62,7 @@ func printUsage(ui *cliui.UI) {
 	fmt.Println("  CLICK_ADDR           Listen address (default :8080)")
 	fmt.Println("  CLICK_DATA_DIR       Data directory (default ./data)")
 	fmt.Println("  CLICK_SERVER_NAME    Display name (default Click Ubuntu Server)")
+	fmt.Println("  CLICK_PUBLIC_URL     Public HTTPS URL (optional, for VPS/Caddy/Tailscale)")
 	fmt.Println("  CLICK_MAX_UPLOAD_MB  Max upload size in MB (default 50)")
 	_ = ui
 }
@@ -70,10 +72,17 @@ func runServe(ui *cliui.UI, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.StringVar(&cfg.Addr, "addr", cfg.Addr, "HTTP listen address")
 	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Data directory path")
+	fs.StringVar(&cfg.PublicURL, "public-url", cfg.PublicURL, "Public HTTPS URL (optional, for VPS/Caddy/Tailscale)")
 	generatePair := fs.Bool("pair", false, "Generate a one-time pairing code on startup")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+
+	normalizedPublicURL, err := config.NormalizePublicURL(cfg.PublicURL)
+	if err != nil {
+		return err
+	}
+	cfg.PublicURL = normalizedPublicURL
 
 	absDataDir, err := cfg.ResolveDataDir()
 	if err != nil {
@@ -114,7 +123,7 @@ func runServe(ui *cliui.UI, args []string) error {
 		}
 	}
 
-	endpoints := cliui.DetectEndpoints(cfg.Addr)
+	endpoints := cliui.DetectEndpoints(cfg.Addr, cfg.PublicURL)
 	panel := ui.RenderStartupPanel(cliui.StartupSummary{
 		Version:          config.Version,
 		ServerName:       cfg.ServerName,
@@ -168,9 +177,10 @@ func runServe(ui *cliui.UI, args []string) error {
 
 func runPairCode(ui *cliui.UI, args []string) error {
 	cfg := config.LoadFromEnv()
-	fs := flag.NewFlagSet("pair-code", flag.ContinueOnError)
+	fs := flag.NewFlagSet("pair", flag.ContinueOnError)
 	fs.StringVar(&cfg.Addr, "addr", cfg.Addr, "HTTP listen address (for LAN URL hint)")
 	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Data directory path")
+	fs.StringVar(&cfg.PublicURL, "public-url", cfg.PublicURL, "Public HTTPS URL (optional, for VPS/Caddy/Tailscale)")
 	ttl := fs.Duration("ttl", 10*time.Minute, "Pairing code time-to-live")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -178,6 +188,12 @@ func runPairCode(ui *cliui.UI, args []string) error {
 	if *ttl <= 0 {
 		return errors.New("ttl must be positive")
 	}
+
+	normalizedPublicURL, err := config.NormalizePublicURL(cfg.PublicURL)
+	if err != nil {
+		return err
+	}
+	cfg.PublicURL = normalizedPublicURL
 
 	absDataDir, err := cfg.ResolveDataDir()
 	if err != nil {
@@ -194,7 +210,7 @@ func runPairCode(ui *cliui.UI, args []string) error {
 		return err
 	}
 
-	endpoints := cliui.DetectEndpoints(cfg.Addr)
+	endpoints := cliui.DetectEndpoints(cfg.Addr, cfg.PublicURL)
 	fmt.Println(ui.RenderPairCodeBox(code, expiresAt, endpoints))
 	return nil
 }

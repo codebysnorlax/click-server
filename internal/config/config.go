@@ -1,6 +1,8 @@
 package config
 
 import (
+	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -8,7 +10,7 @@ import (
 )
 
 const (
-	Version    = "v1.0.1"
+	Version    = "v1.0.3"
 	APIVersion = "v1"
 
 	DefaultAddr        = ":8080"
@@ -22,6 +24,7 @@ type Config struct {
 	Addr        string
 	DataDir     string
 	ServerName  string
+	PublicURL   string
 	MaxUploadMB int64
 }
 
@@ -43,6 +46,9 @@ func LoadFromEnv() Config {
 	if v := strings.TrimSpace(os.Getenv("CLICK_SERVER_NAME")); v != "" {
 		cfg.ServerName = v
 	}
+	if v := strings.TrimSpace(os.Getenv("CLICK_PUBLIC_URL")); v != "" {
+		cfg.PublicURL = strings.TrimRight(v, "/")
+	}
 	if v := strings.TrimSpace(os.Getenv("CLICK_MAX_UPLOAD_MB")); v != "" {
 		if parsed, err := strconv.ParseInt(v, 10, 64); err == nil && parsed > 0 {
 			cfg.MaxUploadMB = parsed
@@ -50,6 +56,23 @@ func LoadFromEnv() Config {
 	}
 
 	return cfg
+}
+
+// NormalizePublicURL trims, strips trailing slashes, and validates optional http(s) public URL.
+func NormalizePublicURL(raw string) (string, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid public url %q: %w", raw, err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if (scheme != "http" && scheme != "https") || parsed.Host == "" {
+		return "", fmt.Errorf("invalid public url %q: must start with http:// or https://", raw)
+	}
+	return trimmed, nil
 }
 
 // MaxUploadBytes returns the maximum allowed upload size in bytes.

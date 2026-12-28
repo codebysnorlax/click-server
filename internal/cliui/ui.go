@@ -1,6 +1,7 @@
 package cliui
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -9,16 +10,100 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/termenv"
+	qrcode "github.com/skip2/go-qrcode"
 
 	"click-server/internal/db"
 )
+
+const maxCandidateURLs = 3
+
+var excludedInterfacePrefixes = []string{
+	"docker",
+	"br-",
+	"veth",
+	"virbr",
+	"cni",
+	"flannel",
+	"podman",
+	"lo",
+}
 
 // Endpoints holds auto-detected HTTP URLs for the server.
 type Endpoints struct {
 	Port          string
 	LANURLs       []string
 	TailscaleURLs []string
+	PublicURL     string
 	LocalURL      string
+}
+
+// CandidateURLs returns up to 3 candidate connection URLs ordered by priority.
+func (e Endpoints) CandidateURLs() []string {
+	urls := make([]string, 0, maxCandidateURLs)
+	seen := make(map[string]bool)
+	add := func(raw string) {
+		if raw == "" || seen[raw] || len(urls) >= maxCandidateURLs {
+			return
+		}
+		seen[raw] = true
+		urls = append(urls, raw)
+	}
+
+	// Reserve one slot for explicit PublicURL if provided alongside multiple local IPs.
+	localLimit := maxCandidateURLs
+	if e.PublicURL != "" {
+		localLimit = maxCandidateURLs - 1
+	}
+
+	for _, u := range e.LANURLs {
+		if len(urls) >= localLimit {
+			break
+		}
+		add(u)
+	}
+	for _, u := range e.TailscaleURLs {
+		if len(urls) >= localLimit {
+			break
+		}
+		add(u)
+	}
+	if e.PublicURL != "" {
+		add(e.PublicURL)
+	}
+	// Fill any remaining slots with extra real interfaces before falling back to LocalURL.
+	for _, u := range e.LANURLs {
+		add(u)
+	}
+	for _, u := range e.TailscaleURLs {
+		add(u)
+	}
+	if len(urls) == 0 && e.LocalURL != "" {
+		add(e.LocalURL)
+	}
+	return urls
+}
+
+// PairingQRPayload is the compact JSON schema encoded into terminal pairing QR codes.
+type PairingQRPayload struct {
+	Version  int      `json:"v"`
+	URLs     []string `json:"u"`
+	Code     string   `json:"c"`
+	Fallback string   `json:"f,omitempty"`
+}
+
+// BuildPairingQRPayload constructs the compact JSON string for pairing QR codes.
+func BuildPairingQRPayload(code string, endpoints Endpoints) (string, error) {
+	payload := PairingQRPayload{
+		Version:  1,
+		URLs:     endpoints.CandidateURLs(),
+		Code:     code,
+		Fallback: endpoints.PublicURL,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }
 
 // StartupSummary contains all fields rendered in the startup connection panel.
@@ -56,8 +141,36 @@ func New() *UI {
 	}
 }
 
-// DetectEndpoints inspects local network interfaces to build LAN, Tailscale, and Local URLs.
-func DetectEndpoints(addr string) Endpoints {
+func isExcludedInterface(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, prefix := range excludedInterfacePrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func detectPrimaryOutboundIPv4() net.IP {
+	conn, err := net.DialTimeout("udp4", "1.1.1.1:80", 300*time.Millisecond)
+	if err != nil {
+		return nil
+	}
+	defer conn.Close()
+
+	addr, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok || addr == nil || addr.IP == nil {
+		return nil
+	}
+	ip4 := addr.IP.To4()
+	if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+		return nil
+	}
+	return ip4
+}
+
+// DetectEndpoints inspects local network interfaces to build LAN, Tailscale, Public, and Local URLs.
+func DetectEndpoints(addr string, publicURL ...string) Endpoints {
 	port := "8080"
 	if _, p, err := net.SplitHostPort(addr); err == nil && p != "" {
 		port = p
@@ -67,15 +180,57 @@ func DetectEndpoints(addr string) Endpoints {
 
 	_, tailscaleCIDR, _ := net.ParseCIDR("100.64.0.0/10")
 
-	var lanURLs []string
-	var tsURLs []string
+	var rawLAN []string
+	var rawTS []string
 	seenLAN := make(map[string]bool)
 	seenTS := make(map[string]bool)
+
+	addAddress := func(ip4 net.IP, prepend bool) {
+		if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+			return
+		}
+		urlStr := fmt.Sprintf("http://%s:%s", ip4.String(), port)
+		if tailscaleCIDR != nil && tailscaleCIDR.Contains(ip4) {
+			if seenTS[urlStr] {
+				if prepend {
+					rawTS = moveToFront(rawTS, urlStr)
+				}
+				return
+			}
+			seenTS[urlStr] = true
+			if prepend {
+				rawTS = append([]string{urlStr}, rawTS...)
+			} else {
+				rawTS = append(rawTS, urlStr)
+			}
+			return
+		}
+
+		if seenLAN[urlStr] {
+			if prepend {
+				rawLAN = moveToFront(rawLAN, urlStr)
+			}
+			return
+		}
+		seenLAN[urlStr] = true
+		if prepend {
+			rawLAN = append([]string{urlStr}, rawLAN...)
+		} else {
+			rawLAN = append(rawLAN, urlStr)
+		}
+	}
+
+	if primaryIP := detectPrimaryOutboundIPv4(); primaryIP != nil {
+		addAddress(primaryIP, true)
+	}
 
 	ifaces, err := net.Interfaces()
 	if err == nil {
 		for _, iface := range ifaces {
 			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			if isExcludedInterface(iface.Name) {
 				continue
 			}
 			addrs, err := iface.Addrs()
@@ -87,33 +242,135 @@ func DetectEndpoints(addr string) Endpoints {
 				if !ok {
 					continue
 				}
-				ip4 := ipNet.IP.To4()
-				if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
-					continue
-				}
-				ipStr := ip4.String()
-				urlStr := fmt.Sprintf("http://%s:%s", ipStr, port)
-				if tailscaleCIDR != nil && tailscaleCIDR.Contains(ip4) {
-					if !seenTS[urlStr] {
-						seenTS[urlStr] = true
-						tsURLs = append(tsURLs, urlStr)
-					}
-				} else {
-					if !seenLAN[urlStr] {
-						seenLAN[urlStr] = true
-						lanURLs = append(lanURLs, urlStr)
-					}
-				}
+				addAddress(ipNet.IP.To4(), false)
 			}
 		}
+	}
+
+	lanURLs, tsURLs := limitLANAndTailscale(rawLAN, rawTS, maxCandidateURLs)
+
+	resolvedPublic := ""
+	if len(publicURL) > 0 {
+		resolvedPublic = strings.TrimRight(strings.TrimSpace(publicURL[0]), "/")
 	}
 
 	return Endpoints{
 		Port:          port,
 		LANURLs:       lanURLs,
 		TailscaleURLs: tsURLs,
+		PublicURL:     resolvedPublic,
 		LocalURL:      fmt.Sprintf("http://127.0.0.1:%s", port),
 	}
+}
+
+func moveToFront(items []string, target string) []string {
+	out := make([]string, 0, len(items))
+	out = append(out, target)
+	for _, item := range items {
+		if item != target {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func limitLANAndTailscale(lan, ts []string, maxTotal int) ([]string, []string) {
+	if maxTotal <= 0 {
+		return nil, nil
+	}
+	lanOut := make([]string, 0, minInt(len(lan), maxTotal))
+	for _, u := range lan {
+		if len(lanOut) >= maxTotal {
+			break
+		}
+		lanOut = append(lanOut, u)
+	}
+	remaining := maxTotal - len(lanOut)
+	tsOut := make([]string, 0, minInt(len(ts), remaining))
+	for _, u := range ts {
+		if len(tsOut) >= remaining {
+			break
+		}
+		tsOut = append(tsOut, u)
+	}
+	return lanOut, tsOut
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// RenderQRMatrix encodes content into a compact QR bitmap rendered with Unicode half-blocks
+// and a 1-module quiet zone.
+func RenderQRMatrix(content string) ([]string, error) {
+	q, err := qrcode.New(content, qrcode.Medium)
+	if err != nil {
+		return nil, err
+	}
+	q.DisableBorder = true
+	bits := q.Bitmap()
+	n := len(bits)
+	if n == 0 {
+		return nil, fmt.Errorf("empty QR bitmap")
+	}
+
+	paddedSize := n + 2
+	at := func(y, x int) bool {
+		if y < 1 || y > n || x < 1 || x > n {
+			return false
+		}
+		return bits[y-1][x-1]
+	}
+
+	rows := make([]string, 0, (paddedSize+1)/2)
+	for y := 0; y < paddedSize; y += 2 {
+		var line strings.Builder
+		line.Grow(paddedSize * 3)
+		for x := 0; x < paddedSize; x++ {
+			top := at(y, x)
+			bot := at(y+1, x)
+			switch {
+			case top && bot:
+				line.WriteRune('█')
+			case top && !bot:
+				line.WriteRune('▀')
+			case !top && bot:
+				line.WriteRune('▄')
+			default:
+				line.WriteRune(' ')
+			}
+		}
+		rows = append(rows, line.String())
+	}
+	return rows, nil
+}
+
+func (u *UI) renderPairingQRBlock(code string, endpoints Endpoints) string {
+	payload, err := BuildPairingQRPayload(code, endpoints)
+	if err != nil {
+		return fmt.Sprintf("QR unavailable: %v", err)
+	}
+	rows, err := RenderQRMatrix(payload)
+	if err != nil {
+		return fmt.Sprintf("QR unavailable: %v", err)
+	}
+
+	qrStyle := u.renderer.NewStyle().
+		Foreground(lipgloss.Color("#000000")).
+		Background(lipgloss.Color("#FFFFFF"))
+
+	styledRows := make([]string, len(rows))
+	for i, r := range rows {
+		if u.isTTY {
+			styledRows[i] = qrStyle.Render(r)
+		} else {
+			styledRows[i] = r
+		}
+	}
+	return strings.Join(styledRows, "\n")
 }
 
 // RenderStartupPanel renders the startup connection summary panel.
@@ -173,11 +430,15 @@ func (u *UI) RenderStartupPanel(s StartupSummary) string {
 			lines = append(lines, labelStyle.Render(lbl)+urlStyle.Render(tsURL))
 		}
 	}
+	if s.Endpoints.PublicURL != "" {
+		lines = append(lines, labelStyle.Render("Public URL")+urlStyle.Render(s.Endpoints.PublicURL))
+	}
 	lines = append(lines, labelStyle.Render("Local URL")+valStyle.Render(s.Endpoints.LocalURL))
 	lines = append(lines, labelStyle.Render("Health Check")+valStyle.Render("GET /health"))
 
 	if s.PairingCode != "" {
 		lines = append(lines, "")
+		qrBlock := u.renderPairingQRBlock(s.PairingCode, s.Endpoints)
 		pairBox := u.renderer.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(lipgloss.Color("222")).
@@ -186,12 +447,15 @@ func (u *UI) RenderStartupPanel(s StartupSummary) string {
 				sectionStyle.Render("PAIRING CODE (FIRST-RUN / --pair)"),
 				labelStyle.Render("Code") + codeStyle.Render(s.PairingCode),
 				labelStyle.Render("Expires At") + valStyle.Render(s.PairingExpiresAt.Local().Format("2006-01-02 15:04:05 MST")),
-				mutedStyle.Render("Open Click -> Settings -> Pair Server -> Enter LAN URL + Code"),
+				"",
+				qrBlock,
+				"",
+				mutedStyle.Render("Scan QR in Click -> Settings -> Pair Server -> Pair with QR"),
 			}, "\n"))
 		lines = append(lines, pairBox)
 	} else {
 		lines = append(lines, "")
-		lines = append(lines, mutedStyle.Render("Run 'click-server pair-code' to generate a new one-time pairing code."))
+		lines = append(lines, mutedStyle.Render("Run 'click-server pair' to generate a new one-time pairing code."))
 	}
 
 	outer := u.renderer.NewStyle().
@@ -229,26 +493,31 @@ func (u *UI) renderStartupPlain(s StartupSummary) string {
 			fmt.Fprintf(&b, "Tailscale (%d)  : %s\n", i+1, ts)
 		}
 	}
+	if s.Endpoints.PublicURL != "" {
+		fmt.Fprintf(&b, "Public URL     : %s\n", s.Endpoints.PublicURL)
+	}
 	fmt.Fprintf(&b, "Local URL      : %s\n", s.Endpoints.LocalURL)
 	fmt.Fprintf(&b, "Health Check   : GET /health\n")
 	if s.PairingCode != "" {
 		fmt.Fprintf(&b, "--- PAIRING CODE ---\n")
 		fmt.Fprintf(&b, "Code           : %s\n", s.PairingCode)
 		fmt.Fprintf(&b, "Expires At     : %s\n", s.PairingExpiresAt.Local().Format("2006-01-02 15:04:05 MST"))
-		fmt.Fprintf(&b, "Connect        : Open Click -> Settings -> Pair Server -> Enter LAN URL + Code\n")
+		fmt.Fprintf(&b, "%s\n", u.renderPairingQRBlock(s.PairingCode, s.Endpoints))
+		fmt.Fprintf(&b, "Connect        : Scan QR in Click -> Settings -> Pair Server -> Pair with QR\n")
 	} else {
-		fmt.Fprintf(&b, "Hint           : Run 'click-server pair-code' to generate a new one-time pairing code.\n")
+		fmt.Fprintf(&b, "Hint           : Run 'click-server pair' to generate a new one-time pairing code.\n")
 	}
 	fmt.Fprintf(&b, "==========================================")
 	return b.String()
 }
 
-// RenderPairCodeBox renders a standalone pairing code box for `click-server pair-code`.
+// RenderPairCodeBox renders a standalone pairing code box with terminal QR code.
 func (u *UI) RenderPairCodeBox(code string, expiresAt time.Time, endpoints Endpoints) string {
 	lanURL := "(none detected)"
 	if len(endpoints.LANURLs) > 0 {
 		lanURL = endpoints.LANURLs[0]
 	}
+	qrBlock := u.renderPairingQRBlock(code, endpoints)
 
 	if !u.isTTY {
 		var b strings.Builder
@@ -256,7 +525,11 @@ func (u *UI) RenderPairCodeBox(code string, expiresAt time.Time, endpoints Endpo
 		fmt.Fprintf(&b, "Code       : %s\n", code)
 		fmt.Fprintf(&b, "Expires At : %s\n", expiresAt.Local().Format("2006-01-02 15:04:05 MST"))
 		fmt.Fprintf(&b, "LAN URL    : %s\n", lanURL)
-		fmt.Fprintf(&b, "Hint       : Open Click -> Settings -> Pair Server -> Enter LAN URL + Code")
+		if endpoints.PublicURL != "" {
+			fmt.Fprintf(&b, "Public URL : %s\n", endpoints.PublicURL)
+		}
+		fmt.Fprintf(&b, "\n%s\n\n", qrBlock)
+		fmt.Fprintf(&b, "Hint       : Scan QR in Click -> Settings -> Pair Server -> Pair with QR")
 		return b.String()
 	}
 
@@ -271,15 +544,24 @@ func (u *UI) RenderPairCodeBox(code string, expiresAt time.Time, endpoints Endpo
 	urlStyle := u.renderer.NewStyle().Bold(true).Foreground(lipgloss.Color("114"))
 	mutedStyle := u.renderer.NewStyle().Foreground(lipgloss.Color("244"))
 
-	content := strings.Join([]string{
+	rows := []string{
 		tagStyle.Render("PAIR") + " " + valStyle.Render("One-Time Pairing Code"),
 		"",
 		labelStyle.Render("Code") + codeStyle.Render(code),
 		labelStyle.Render("Expires At") + valStyle.Render(expiresAt.Local().Format("2006-01-02 15:04:05 MST")),
 		labelStyle.Render("LAN URL") + urlStyle.Render(lanURL),
+	}
+	if endpoints.PublicURL != "" {
+		rows = append(rows, labelStyle.Render("Public URL")+urlStyle.Render(endpoints.PublicURL))
+	}
+	rows = append(rows,
 		"",
-		mutedStyle.Render("Open Click -> Settings -> Pair Server -> Enter LAN URL + Code"),
-	}, "\n")
+		qrBlock,
+		"",
+		mutedStyle.Render("Scan QR in Click -> Settings -> Pair Server -> Pair with QR"),
+	)
+
+	content := strings.Join(rows, "\n")
 
 	return u.renderer.NewStyle().
 		Border(lipgloss.RoundedBorder()).
