@@ -206,14 +206,16 @@ func TestDeviceMeValidInvalidAndRevoked(t *testing.T) {
 		t.Fatalf("expected 200 for valid token, got %d: %s", rec.Code, rec.Body.String())
 	}
 	var meResp struct {
-		DeviceID   string `json:"deviceId"`
-		DeviceName string `json:"deviceName"`
-		Registered bool   `json:"registered"`
+		DeviceID      string `json:"deviceId"`
+		DeviceName    string `json:"deviceName"`
+		Registered    bool   `json:"registered"`
+		ServerVersion string `json:"serverVersion"`
+		APIVersion    string `json:"apiVersion"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &meResp); err != nil {
 		t.Fatalf("unmarshal me: %v", err)
 	}
-	if meResp.DeviceID != deviceID || meResp.DeviceName != "Galaxy S24" || !meResp.Registered {
+	if meResp.DeviceID != deviceID || meResp.DeviceName != "Galaxy S24" || !meResp.Registered || meResp.ServerVersion != config.Version || meResp.APIVersion != config.APIVersion {
 		t.Fatalf("unexpected /devices/me response: %+v", meResp)
 	}
 

@@ -99,10 +99,11 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{
-		"status":     "ok",
-		"serverId":   s.serverID,
-		"serverName": s.cfg.ServerName,
-		"apiVersion": config.APIVersion,
+		"status":        "ok",
+		"serverId":      s.serverID,
+		"serverName":    s.cfg.ServerName,
+		"serverVersion": config.Version,
+		"apiVersion":    config.APIVersion,
 	})
 }
 
@@ -170,12 +171,13 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"deviceId":    deviceID,
-		"serverId":    s.serverID,
-		"deviceToken": deviceToken,
-		"serverName":  s.cfg.ServerName,
-		"apiVersion":  config.APIVersion,
-		"pairedAt":    now.Format(time.RFC3339),
+		"deviceId":      deviceID,
+		"serverId":      s.serverID,
+		"deviceToken":   deviceToken,
+		"serverName":    s.cfg.ServerName,
+		"serverVersion": config.Version,
+		"apiVersion":    config.APIVersion,
+		"pairedAt":      now.Format(time.RFC3339),
 	})
 }
 
@@ -187,13 +189,14 @@ func (s *Server) handleDeviceMe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"deviceId":   dev.ID,
-		"deviceName": dev.Name,
-		"serverId":   s.serverID,
-		"serverName": s.cfg.ServerName,
-		"registered": true,
-		"apiVersion": config.APIVersion,
-		"serverTime": time.Now().UTC().Format(time.RFC3339),
+		"deviceId":      dev.ID,
+		"deviceName":    dev.Name,
+		"serverId":      s.serverID,
+		"serverName":    s.cfg.ServerName,
+		"registered":    true,
+		"serverVersion": config.Version,
+		"apiVersion":    config.APIVersion,
+		"serverTime":    time.Now().UTC().Format(time.RFC3339),
 	})
 }
 

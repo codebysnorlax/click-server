@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	Version    = "v1.0.0"
+	Version    = "v1.0.1"
 	APIVersion = "v1"
 
 	DefaultAddr        = ":8080"
