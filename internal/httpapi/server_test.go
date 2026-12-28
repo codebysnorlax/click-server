@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -12,8 +13,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"click-server/internal/auth"
 	"click-server/internal/cliui"
@@ -270,7 +274,7 @@ func TestRotateDeviceToken(t *testing.T) {
 
 func TestFullUploadFlowAndIdempotency(t *testing.T) {
 	env := newTestEnv(t)
-	_, token := env.pairTestDevice(t, "Pixel 8 Pro")
+	deviceID, token := env.pairTestDevice(t, "Pixel 8 Pro")
 
 	photoBytes := []byte("FAKE_JPEG_HEADER_0123456789_LOSSLESS_PAYLOAD_TEST")
 	sum := sha256.Sum256(photoBytes)
@@ -329,10 +333,11 @@ func TestFullUploadFlowAndIdempotency(t *testing.T) {
 		t.Fatalf("unexpected PUT response: %+v", putResp)
 	}
 
-	// 3. Verify byte-for-byte file on disk under photos/2026/12/
-	matches, err := filepath.Glob(filepath.Join(env.dataDir, "photos", "2026", "12", "*.jpg"))
+	// 3. Verify byte-for-byte file on disk under photos/<deviceFolder>/2026/12/
+	expectedFolder := "Pixel_8_Pro_" + storage.ShortDeviceID(deviceID)
+	matches, err := filepath.Glob(filepath.Join(env.dataDir, "photos", expectedFolder, "2026", "12", "*.jpg"))
 	if err != nil || len(matches) != 1 {
-		t.Fatalf("expected 1 stored photo in photos/2026/12/, got %v (err=%v)", matches, err)
+		t.Fatalf("expected 1 stored photo in photos/%s/2026/12/, got %v (err=%v)", expectedFolder, matches, err)
 	}
 	storedBytes, err := os.ReadFile(matches[0])
 	if err != nil {
@@ -510,10 +515,11 @@ func TestUnpairDevicePreservesPhotos(t *testing.T) {
 		t.Fatalf("expected 401 after unpair, got %d", meRec.Code)
 	}
 
-	// Stored file and server stats remain intact.
-	matches, err := filepath.Glob(filepath.Join(env.dataDir, "photos", "2026", "12", "*.jpg"))
+	// Stored file and server stats remain intact under the device folder.
+	expectedFolder := "Pixel_9_Pro_" + storage.ShortDeviceID(deviceID)
+	matches, err := filepath.Glob(filepath.Join(env.dataDir, "photos", expectedFolder, "2026", "12", "*.jpg"))
 	if err != nil || len(matches) != 1 {
-		t.Fatalf("expected 1 preserved photo on disk, got %v (err=%v)", matches, err)
+		t.Fatalf("expected 1 preserved photo on disk in %s, got %v (err=%v)", expectedFolder, matches, err)
 	}
 	stats, err := env.db.GetServerStats(context.Background())
 	if err != nil {
@@ -526,7 +532,7 @@ func TestUnpairDevicePreservesPhotos(t *testing.T) {
 
 func TestManualFileDeleteUpdatesStatsAndDevices(t *testing.T) {
 	env := newTestEnv(t)
-	_, token := env.pairTestDevice(t, "Pixel 9")
+	deviceID, token := env.pairTestDevice(t, "Pixel 9")
 
 	photoBytes := []byte("MANUAL_DELETE_RECONCILE_BYTES_123456789")
 	sum := sha256.Sum256(photoBytes)
@@ -559,9 +565,10 @@ func TestManualFileDeleteUpdatesStatsAndDevices(t *testing.T) {
 		t.Fatalf("PUT content failed: %d %s", putRec.Code, putRec.Body.String())
 	}
 
-	matches, err := filepath.Glob(filepath.Join(env.dataDir, "photos", "2026", "12", "*.jpg"))
+	expectedFolder := "Pixel_9_" + storage.ShortDeviceID(deviceID)
+	matches, err := filepath.Glob(filepath.Join(env.dataDir, "photos", expectedFolder, "2026", "12", "*.jpg"))
 	if err != nil || len(matches) != 1 {
-		t.Fatalf("expected 1 stored photo on disk, got %v (err=%v)", matches, err)
+		t.Fatalf("expected 1 stored photo on disk in %s, got %v (err=%v)", expectedFolder, matches, err)
 	}
 
 	// Manually delete the stored photo from disk.
@@ -619,5 +626,467 @@ func TestManualFileDeleteUpdatesStatsAndDevices(t *testing.T) {
 	}
 	if statsAfter.TotalPhotos != 1 || statsAfter.TotalStoredBytes != int64(len(photoBytes)) {
 		t.Fatalf("expected 1 photo restored after re-upload, got %+v", statsAfter)
+	}
+}
+
+func (e *testEnv) uploadTestPhoto(t *testing.T, token, clientPhotoID, capturedAt string, payload []byte) string {
+	t.Helper()
+	sum := sha256.Sum256(payload)
+	expectedSHA := hex.EncodeToString(sum[:])
+
+	initRec := e.doJSON(t, http.MethodPost, "/api/v1/uploads/initiate", token, map[string]any{
+		"clientPhotoId": clientPhotoID,
+		"sha256":        expectedSHA,
+		"sizeBytes":     len(payload),
+		"contentType":   "image/jpeg",
+		"capturedAt":    capturedAt,
+	})
+	if initRec.Code != http.StatusCreated && initRec.Code != http.StatusOK {
+		t.Fatalf("initiate %s failed: %d %s", clientPhotoID, initRec.Code, initRec.Body.String())
+	}
+	var initResp struct {
+		UploadID string `json:"uploadId"`
+	}
+	if err := json.Unmarshal(initRec.Body.Bytes(), &initResp); err != nil {
+		t.Fatalf("unmarshal initiate: %v", err)
+	}
+
+	putReq := httptest.NewRequest(http.MethodPut, "/api/v1/uploads/"+initResp.UploadID+"/content", bytes.NewReader(payload))
+	putReq.Header.Set("Authorization", "Bearer "+token)
+	putReq.Header.Set("Content-Type", "image/jpeg")
+	putReq.Header.Set("X-Content-SHA256", expectedSHA)
+	putRec := httptest.NewRecorder()
+	e.handler.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT content %s failed: %d %s", clientPhotoID, putRec.Code, putRec.Body.String())
+	}
+	return initResp.UploadID
+}
+
+func TestSameDeviceNameSeparateFolders(t *testing.T) {
+	env := newTestEnv(t)
+
+	devA, tokenA := env.pairTestDevice(t, "Pixel 8")
+	devB, tokenB := env.pairTestDevice(t, "Pixel 8")
+	if devA == devB {
+		t.Fatalf("expected distinct device IDs, both got %s", devA)
+	}
+
+	bytesA := []byte("USER_A_PIXEL_8_PHOTO_PAYLOAD_001")
+	bytesB := []byte("USER_B_PIXEL_8_PHOTO_PAYLOAD_002")
+
+	env.uploadTestPhoto(t, tokenA, "same_name_photo", "2026-12-28T15:00:00Z", bytesA)
+	env.uploadTestPhoto(t, tokenB, "same_name_photo", "2026-12-28T15:00:00Z", bytesB)
+
+	folderA := "Pixel_8_" + storage.ShortDeviceID(devA)
+	folderB := "Pixel_8_" + storage.ShortDeviceID(devB)
+	if folderA == folderB {
+		t.Fatalf("expected distinct folders for same-named devices, both got %s", folderA)
+	}
+
+	matchesA, err := filepath.Glob(filepath.Join(env.dataDir, "photos", folderA, "2026", "12", "*.jpg"))
+	if err != nil || len(matchesA) != 1 {
+		t.Fatalf("expected 1 photo in folderA %s, got %v (err=%v)", folderA, matchesA, err)
+	}
+	matchesB, err := filepath.Glob(filepath.Join(env.dataDir, "photos", folderB, "2026", "12", "*.jpg"))
+	if err != nil || len(matchesB) != 1 {
+		t.Fatalf("expected 1 photo in folderB %s, got %v (err=%v)", folderB, matchesB, err)
+	}
+
+	gotA, _ := os.ReadFile(matchesA[0])
+	gotB, _ := os.ReadFile(matchesB[0])
+	if !bytes.Equal(gotA, bytesA) || !bytes.Equal(gotB, bytesB) {
+		t.Fatalf("photo contents mismatched or cross-contaminated between device folders")
+	}
+
+	// Shared legacy path photos/2026/ must not exist.
+	if _, err := os.Stat(filepath.Join(env.dataDir, "photos", "2026")); !os.IsNotExist(err) {
+		t.Fatalf("expected no flat photos/2026/ directory")
+	}
+
+	stats, err := env.db.GetServerStats(context.Background())
+	if err != nil {
+		t.Fatalf("GetServerStats: %v", err)
+	}
+	if stats.ActiveDevices != 2 || stats.TotalPhotos != 2 {
+		t.Fatalf("expected 2 active devices and 2 total photos, got %+v", stats)
+	}
+}
+
+func TestDeviceRenameSanitizationCollisionAndPathSync(t *testing.T) {
+	env := newTestEnv(t)
+
+	// 1. Unsafe characters / path traversal in initial device name are safely sanitized.
+	dev1, token1 := env.pairTestDevice(t, "../../evil/My:Phone*?")
+	dev2, token2 := env.pairTestDevice(t, "Second Phone")
+
+	// Rename dev2 BEFORE any photos exist on disk (missing old dir case).
+	emptyRenameRec := env.doJSON(t, http.MethodPatch, "/api/v1/devices/me", token2, map[string]string{
+		"deviceName": "   ",
+	})
+	if emptyRenameRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty deviceName, got %d", emptyRenameRec.Code)
+	}
+
+	preUploadRename := env.doJSON(t, http.MethodPatch, "/api/v1/devices/me", token2, map[string]string{
+		"deviceName": "Backup Tablet",
+	})
+	if preUploadRename.Code != http.StatusOK {
+		t.Fatalf("expected 200 on pre-upload rename, got %d: %s", preUploadRename.Code, preUploadRename.Body.String())
+	}
+
+	// 2. Upload photo from dev1 -> lands in sanitized folder under photos/.
+	photo1 := []byte("RENAME_FLOW_PHOTO_1_BYTES_AABBCCDD")
+	uploadID1 := env.uploadTestPhoto(t, token1, "rename_p1", "2026-12-28T16:10:00Z", photo1)
+
+	oldFolder1 := "evil_My_Phone_" + storage.ShortDeviceID(dev1)
+	oldMatches, err := filepath.Glob(filepath.Join(env.dataDir, "photos", oldFolder1, "2026", "12", "*.jpg"))
+	if err != nil || len(oldMatches) != 1 {
+		t.Fatalf("expected photo in sanitized folder %s, got %v (err=%v)", oldFolder1, oldMatches, err)
+	}
+
+	// 3. Rename dev1 to "Backup Tablet" (same display name as dev2!) -> folders stay separate.
+	renameRec := env.doJSON(t, http.MethodPatch, "/api/v1/devices/me", token1, map[string]string{
+		"deviceName": "Backup Tablet",
+	})
+	if renameRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on PATCH /devices/me, got %d: %s", renameRec.Code, renameRec.Body.String())
+	}
+	var renameResp struct {
+		DeviceName string `json:"deviceName"`
+		StorageDir string `json:"storageDir"`
+	}
+	if err := json.Unmarshal(renameRec.Body.Bytes(), &renameResp); err != nil {
+		t.Fatalf("unmarshal rename response: %v", err)
+	}
+	expectedNewFolder1 := "Backup_Tablet_" + storage.ShortDeviceID(dev1)
+	if renameResp.DeviceName != "Backup Tablet" || renameResp.StorageDir != expectedNewFolder1 {
+		t.Fatalf("unexpected rename response: %+v", renameResp)
+	}
+
+	// Old folder must be removed; photo must exist at new folder; idempotent PUT + GET must still succeed.
+	if _, err := os.Stat(filepath.Join(env.dataDir, "photos", oldFolder1)); !os.IsNotExist(err) {
+		t.Fatalf("expected old folder %s to be moved away", oldFolder1)
+	}
+	newMatches, err := filepath.Glob(filepath.Join(env.dataDir, "photos", expectedNewFolder1, "2026", "12", "*.jpg"))
+	if err != nil || len(newMatches) != 1 {
+		t.Fatalf("expected moved photo in %s, got %v (err=%v)", expectedNewFolder1, newMatches, err)
+	}
+	movedBytes, _ := os.ReadFile(newMatches[0])
+	if !bytes.Equal(movedBytes, photo1) {
+		t.Fatalf("moved photo bytes corrupted")
+	}
+
+	// Upload from dev2 (also "Backup Tablet") goes to its own separate folder.
+	photo2 := []byte("RENAME_FLOW_PHOTO_2_BYTES_EEFF0011")
+	env.uploadTestPhoto(t, token2, "rename_p2", "2026-12-28T16:15:00Z", photo2)
+	expectedFolder2 := "Backup_Tablet_" + storage.ShortDeviceID(dev2)
+	dev2Matches, err := filepath.Glob(filepath.Join(env.dataDir, "photos", expectedFolder2, "2026", "12", "*.jpg"))
+	if err != nil || len(dev2Matches) != 1 {
+		t.Fatalf("expected dev2 photo in %s, got %v (err=%v)", expectedFolder2, dev2Matches, err)
+	}
+
+	// Subsequent upload from dev1 goes directly into the new folder, and stats stay 2.
+	env.uploadTestPhoto(t, token1, "rename_p1_second", "2026-12-28T16:20:00Z", []byte("SECOND_PHOTO_AFTER_RENAME"))
+	dev1AfterMatches, _ := filepath.Glob(filepath.Join(env.dataDir, "photos", expectedNewFolder1, "2026", "12", "*.jpg"))
+	if len(dev1AfterMatches) != 2 {
+		t.Fatalf("expected 2 photos in renamed dev1 folder %s, got %d", expectedNewFolder1, len(dev1AfterMatches))
+	}
+
+	// GET /uploads/{id} on the moved photo remains SERVER_VERIFIED + durable.
+	getRec := env.doJSON(t, http.MethodGet, "/api/v1/uploads/"+uploadID1, token1, nil)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET moved upload, got %d", getRec.Code)
+	}
+	var getResp struct {
+		Status  string `json:"status"`
+		Durable bool   `json:"durable"`
+	}
+	_ = json.Unmarshal(getRec.Body.Bytes(), &getResp)
+	if getResp.Status != "SERVER_VERIFIED" || !getResp.Durable {
+		t.Fatalf("expected SERVER_VERIFIED durable after rename, got %+v", getResp)
+	}
+
+	stats, err := env.db.GetServerStats(context.Background())
+	if err != nil {
+		t.Fatalf("GetServerStats: %v", err)
+	}
+	if stats.TotalPhotos != 3 {
+		t.Fatalf("expected 3 total photos across both renamed devices, got %+v", stats)
+	}
+}
+
+func TestLegacyPhotosAutoMigrateOnStartup(t *testing.T) {
+	dataDir := t.TempDir()
+	legacyDir := filepath.Join(dataDir, "photos", "2026", "11")
+	if err := os.MkdirAll(legacyDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll legacy dir: %v", err)
+	}
+
+	legacyFileA := filepath.Join(legacyDir, "20261105_120000_aaaaaaaaaaaa.jpg")
+	legacyFileB := filepath.Join(legacyDir, "20261105_120001_bbbbbbbbbbbb.jpg")
+	bytesA := []byte("LEGACY_PHOTO_DEVICE_A_DATA")
+	bytesB := []byte("LEGACY_PHOTO_DEVICE_B_DATA")
+	if err := os.WriteFile(legacyFileA, bytesA, 0o644); err != nil {
+		t.Fatalf("write legacyFileA: %v", err)
+	}
+	if err := os.WriteFile(legacyFileB, bytesB, 0o644); err != nil {
+		t.Fatalf("write legacyFileB: %v", err)
+	}
+
+	// Build a pre-storage_dir SQLite database matching v1.0.5 schema.
+	rawDB, err := sql.Open("sqlite", filepath.Join(dataDir, "click.db"))
+	if err != nil {
+		t.Fatalf("sql.Open raw sqlite: %v", err)
+	}
+	legacySchema := `
+CREATE TABLE server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE pairing_codes (id TEXT PRIMARY KEY, code_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT, used_by_device_id TEXT);
+CREATE TABLE devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, revoked_at TEXT);
+CREATE TABLE uploads (upload_id TEXT PRIMARY KEY, device_id TEXT NOT NULL REFERENCES devices(id), client_photo_id TEXT NOT NULL, expected_sha256 TEXT NOT NULL, verified_sha256 TEXT, expected_size_bytes INTEGER NOT NULL, actual_size_bytes INTEGER, content_type TEXT NOT NULL, captured_at TEXT NOT NULL, status TEXT NOT NULL, durable INTEGER NOT NULL DEFAULT 0, final_path TEXT, error_message TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(device_id, client_photo_id));
+INSERT INTO server_meta (key, value) VALUES ('server_id', 'srv_legacy1234567890');
+INSERT INTO devices (id, name, token_hash, created_at, last_seen_at) VALUES
+  ('dev_1111222233334444', 'Shared Name', 'tokhash_a', '2026-11-05T10:00:00Z', '2026-11-05T10:00:00Z'),
+  ('dev_5555666677778888', 'Shared Name', 'tokhash_b', '2026-11-05T10:01:00Z', '2026-11-05T10:01:00Z');
+`
+	if _, err := rawDB.Exec(legacySchema); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("exec legacy schema: %v", err)
+	}
+	sumA := sha256.Sum256(bytesA)
+	sumB := sha256.Sum256(bytesB)
+	_, err = rawDB.Exec(
+		`INSERT INTO uploads (upload_id, device_id, client_photo_id, expected_sha256, verified_sha256, expected_size_bytes, actual_size_bytes, content_type, captured_at, status, durable, final_path, created_at, updated_at) VALUES
+		 ('upl_aaaaaaaaaaaaaaaaaaaaaaaa', 'dev_1111222233334444', 'c1', ?, ?, ?, ?, 'image/jpeg', '2026-11-05T12:00:00Z', 'SERVER_VERIFIED', 1, ?, '2026-11-05T12:00:00Z', '2026-11-05T12:00:00Z'),
+		 ('upl_bbbbbbbbbbbbbbbbbbbbbbbb', 'dev_5555666677778888', 'c2', ?, ?, ?, ?, 'image/jpeg', '2026-11-05T12:00:01Z', 'SERVER_VERIFIED', 1, ?, '2026-11-05T12:00:01Z', '2026-11-05T12:00:01Z')`,
+		hex.EncodeToString(sumA[:]), hex.EncodeToString(sumA[:]), len(bytesA), len(bytesA), legacyFileA,
+		hex.EncodeToString(sumB[:]), hex.EncodeToString(sumB[:]), len(bytesB), len(bytesB), legacyFileB,
+	)
+	_ = rawDB.Close()
+	if err != nil {
+		t.Fatalf("insert legacy uploads: %v", err)
+	}
+
+	// Opening via db.Open must auto-migrate devices.storage_dir and move legacy photos cleanly.
+	migratedDB, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatalf("db.Open migrate: %v", err)
+	}
+	defer migratedDB.Close()
+
+	// Empty legacy tree photos/2026 should have been cleaned up.
+	if _, err := os.Stat(filepath.Join(dataDir, "photos", "2026")); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy photos/2026 tree to be cleaned up after migration")
+	}
+
+	wantFileA := filepath.Join(dataDir, "photos", "Shared_Name_11112222", "2026", "11", filepath.Base(legacyFileA))
+	wantFileB := filepath.Join(dataDir, "photos", "Shared_Name_55556666", "2026", "11", filepath.Base(legacyFileB))
+	gotA, err := os.ReadFile(wantFileA)
+	if err != nil || !bytes.Equal(gotA, bytesA) {
+		t.Fatalf("expected migrated file A at %s: err=%v", wantFileA, err)
+	}
+	gotB, err := os.ReadFile(wantFileB)
+	if err != nil || !bytes.Equal(gotB, bytesB) {
+		t.Fatalf("expected migrated file B at %s: err=%v", wantFileB, err)
+	}
+
+	stats, err := migratedDB.GetServerStats(context.Background())
+	if err != nil {
+		t.Fatalf("GetServerStats after migration: %v", err)
+	}
+	if stats.TotalPhotos != 2 || stats.TotalStoredBytes != int64(len(bytesA)+len(bytesB)) {
+		t.Fatalf("expected 2 migrated photos intact in stats, got %+v", stats)
+	}
+
+	devs, err := migratedDB.ListDevices(context.Background())
+	if err != nil || len(devs) != 2 {
+		t.Fatalf("ListDevices after migration: len=%d err=%v", len(devs), err)
+	}
+	for _, d := range devs {
+		if d.PhotoCount != 1 || !strings.HasPrefix(d.StorageDir, "Shared_Name_") {
+			t.Fatalf("unexpected migrated device row: %+v", d)
+		}
+	}
+}
+
+func TestConcurrentUploadsAndDeviceRename(t *testing.T) {
+	env := newTestEnv(t)
+	deviceID, token := env.pairTestDevice(t, "Concurrent Phone")
+
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		idx := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			payload := []byte("CONCURRENT_UPLOAD_TEST_" + strings.Repeat(string(rune('A'+idx)), 128))
+			sum := sha256.Sum256(payload)
+			sha := hex.EncodeToString(sum[:])
+			cid := "conc_" + string(rune('0'+idx))
+
+			reqBody, _ := json.Marshal(map[string]any{
+				"clientPhotoId": cid,
+				"sha256":        sha,
+				"sizeBytes":     len(payload),
+				"contentType":   "image/jpeg",
+				"capturedAt":    "2026-12-28T17:00:00Z",
+			})
+			initReq := httptest.NewRequest(http.MethodPost, "/api/v1/uploads/initiate", bytes.NewReader(reqBody))
+			initReq.Header.Set("Authorization", "Bearer "+token)
+			initReq.Header.Set("Content-Type", "application/json")
+			initRec := httptest.NewRecorder()
+			env.handler.ServeHTTP(initRec, initReq)
+			if initRec.Code != http.StatusCreated {
+				t.Errorf("concurrent initiate %d failed: %d %s", idx, initRec.Code, initRec.Body.String())
+				return
+			}
+			var ir struct {
+				UploadID string `json:"uploadId"`
+			}
+			_ = json.Unmarshal(initRec.Body.Bytes(), &ir)
+
+			putReq := httptest.NewRequest(http.MethodPut, "/api/v1/uploads/"+ir.UploadID+"/content", bytes.NewReader(payload))
+			putReq.Header.Set("Authorization", "Bearer "+token)
+			putReq.Header.Set("Content-Type", "image/jpeg")
+			putReq.Header.Set("X-Content-SHA256", sha)
+			putRec := httptest.NewRecorder()
+			env.handler.ServeHTTP(putRec, putReq)
+			if putRec.Code != http.StatusOK {
+				t.Errorf("concurrent PUT %d failed: %d %s", idx, putRec.Code, putRec.Body.String())
+			}
+		}()
+	}
+
+	// Rename midway concurrently with uploads.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		time.Sleep(2 * time.Millisecond)
+		body, _ := json.Marshal(map[string]string{"deviceName": "Renamed Concurrent"})
+		req := httptest.NewRequest(http.MethodPatch, "/api/v1/devices/me", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("concurrent PATCH /devices/me failed: %d %s", rec.Code, rec.Body.String())
+		}
+	}()
+
+	wg.Wait()
+
+	finalFolder := "Renamed_Concurrent_" + storage.ShortDeviceID(deviceID)
+	matches, err := filepath.Glob(filepath.Join(env.dataDir, "photos", finalFolder, "2026", "12", "*.jpg"))
+	if err != nil || len(matches) != 6 {
+		t.Fatalf("expected all 6 concurrent photos in final folder %s, got %d (%v, err=%v)", finalFolder, len(matches), matches, err)
+	}
+
+	oldFolder := "Concurrent_Phone_" + storage.ShortDeviceID(deviceID)
+	if _, err := os.Stat(filepath.Join(env.dataDir, "photos", oldFolder)); !os.IsNotExist(err) {
+		t.Fatalf("expected old folder %s not to exist after concurrent rename", oldFolder)
+	}
+
+	stats, err := env.db.GetServerStats(context.Background())
+	if err != nil {
+		t.Fatalf("GetServerStats: %v", err)
+	}
+	if stats.TotalPhotos != 6 {
+		t.Fatalf("expected 6 verified photos in DB, got %+v", stats)
+	}
+}
+
+func TestHeartbeatRequestsUseInlineUpdaterAndErrorsLogNormally(t *testing.T) {
+	dataDir := t.TempDir()
+	database, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer database.Close()
+
+	store, err := storage.NewStore(dataDir)
+	if err != nil {
+		t.Fatalf("storage.NewStore: %v", err)
+	}
+	serverID, err := database.GetServerID(context.Background())
+	if err != nil {
+		t.Fatalf("GetServerID: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	liveOut := cliui.NewLiveWriter(&logBuf, true)
+	ui := &cliui.UI{}
+	cfg := config.Config{
+		Addr:        ":0",
+		DataDir:     dataDir,
+		ServerName:  "Inline Log Server",
+		MaxUploadMB: 10,
+	}
+	srv := httpapi.NewServer(cfg, database, store, ui, liveOut, serverID)
+	handler := srv.Handler()
+
+	// Pair a test device (logged as a normal line).
+	codeDisplay, codeNorm, _ := auth.GeneratePairingCode()
+	pairID, _ := auth.GeneratePairingID()
+	now := time.Now().UTC()
+	_ = database.CreatePairingCode(context.Background(), pairID, auth.SHA256Hex(codeNorm), now, now.Add(10*time.Minute))
+
+	pairBody, _ := json.Marshal(map[string]string{
+		"pairingCode": codeDisplay,
+		"deviceName":  "Pixel 9",
+	})
+	pairReq := httptest.NewRequest(http.MethodPost, "/api/v1/devices/pair", bytes.NewReader(pairBody))
+	pairReq.RemoteAddr = "192.168.1.99:5555"
+	pairRec := httptest.NewRecorder()
+	handler.ServeHTTP(pairRec, pairReq)
+	if pairRec.Code != http.StatusOK {
+		t.Fatalf("pair failed: %d", pairRec.Code)
+	}
+	var pairResp struct {
+		DeviceToken string `json:"deviceToken"`
+	}
+	_ = json.Unmarshal(pairRec.Body.Bytes(), &pairResp)
+
+	// Send repeated 200 heartbeats (/health and /api/v1/devices/me).
+	newlinesBefore := strings.Count(logBuf.String(), "\n")
+	for i := 0; i < 3; i++ {
+		hReq := httptest.NewRequest(http.MethodGet, "/health", nil)
+		hRec := httptest.NewRecorder()
+		handler.ServeHTTP(hRec, hReq)
+		if hRec.Code != http.StatusOK {
+			t.Fatalf("health failed: %d", hRec.Code)
+		}
+
+		meReq := httptest.NewRequest(http.MethodGet, "/api/v1/devices/me", nil)
+		meReq.Header.Set("Authorization", "Bearer "+pairResp.DeviceToken)
+		meRec := httptest.NewRecorder()
+		handler.ServeHTTP(meRec, meReq)
+		if meRec.Code != http.StatusOK {
+			t.Fatalf("devices/me failed: %d", meRec.Code)
+		}
+	}
+
+	outAfterHeartbeats := logBuf.String()
+	if strings.Count(outAfterHeartbeats, "\n") != newlinesBefore {
+		t.Fatalf("expected 0 extra newlines for 200 heartbeat requests, got output:\n%q", outAfterHeartbeats)
+	}
+	if !strings.Contains(outAfterHeartbeats, "\r\033[2K") || !strings.Contains(outAfterHeartbeats, "Pixel 9") || !strings.Contains(outAfterHeartbeats, "#6") {
+		t.Fatalf("expected inline health ticker output with device name and seq #6, got:\n%q", outAfterHeartbeats)
+	}
+
+	// An unauthorized GET /api/v1/devices/me (401) must still scroll into the log normally.
+	badReq := httptest.NewRequest(http.MethodGet, "/api/v1/devices/me", nil)
+	badReq.Header.Set("Authorization", "Bearer "+strings.Repeat("0", 64))
+	badRec := httptest.NewRecorder()
+	handler.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad token, got %d", badRec.Code)
+	}
+
+	outAfterErr := logBuf.String()
+	if strings.Count(outAfterErr, "\n") != newlinesBefore+1 {
+		t.Fatalf("expected 401 error to append 1 scrolling log line, got:\n%q", outAfterErr)
+	}
+	if !strings.Contains(outAfterErr, "401") {
+		t.Fatalf("expected 401 status in log output, got:\n%q", outAfterErr)
 	}
 }

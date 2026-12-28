@@ -6,13 +6,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -23,29 +21,6 @@ import (
 	"click-server/internal/httpapi"
 	"click-server/internal/storage"
 )
-
-type syncWriter struct {
-	mu sync.Mutex
-	w  io.Writer
-}
-
-func (sw *syncWriter) Write(p []byte) (int, error) {
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
-	return sw.w.Write(p)
-}
-
-func (sw *syncWriter) Println(a ...any) {
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
-	fmt.Fprintln(sw.w, a...)
-}
-
-func (sw *syncWriter) Print(s string) {
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
-	fmt.Fprint(sw.w, s)
-}
 
 func main() {
 	ui := cliui.New()
@@ -87,6 +62,7 @@ func printUsage(ui *cliui.UI) {
 	fmt.Println("  click-server pair-code [--ttl 10m] [--data-dir ./data] [--addr :8080] [--public-url https://...]")
 	fmt.Println("  click-server status [--data-dir ./data]")
 	fmt.Println("  click-server devices list [--data-dir ./data]")
+	fmt.Println("  click-server devices rename <deviceId> <newName> [--data-dir ./data]")
 	fmt.Println("  click-server devices revoke <deviceId> [--data-dir ./data]")
 	fmt.Println("  click-server devices remove <deviceId> [--data-dir ./data]")
 	fmt.Println()
@@ -155,10 +131,11 @@ func runServe(ui *cliui.UI, args []string) error {
 		}
 	}
 
-	out := &syncWriter{w: os.Stdout}
+	out := cliui.NewLiveWriter(os.Stdout, ui.IsTTY())
 	interactive := cliui.HasInteractiveStdin()
 
 	printStartupBanner := func(code string, expiresAt time.Time, activeCount int) {
+		out.PauseInline()
 		endpoints := cliui.DetectEndpoints(cfg.Addr, cfg.PublicURL)
 		panel := ui.RenderStartupPanel(cliui.StartupSummary{
 			Version:          config.Version,
@@ -176,6 +153,7 @@ func runServe(ui *cliui.UI, args []string) error {
 			out.Println(ui.RenderControlsBar())
 		}
 		out.Println()
+		out.ResumeInline()
 	}
 
 	printStartupBanner(pairCode, pairExpiresAt, activeDevices)
@@ -204,6 +182,7 @@ func runServe(ui *cliui.UI, args []string) error {
 	}
 
 	gracefulShutdown := func(reason string) error {
+		out.PauseInline()
 		out.Println()
 		out.Println(ui.StatusLine("WARN", reason))
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -233,7 +212,7 @@ func runInteractiveControls(
 	ui *cliui.UI,
 	cfg config.Config,
 	database *db.DB,
-	out *syncWriter,
+	out *cliui.LiveWriter,
 	serverID string,
 	absDataDir string,
 	quitCh chan<- struct{},
@@ -260,10 +239,12 @@ func runInteractiveControls(
 				out.Println(ui.StatusLine("ERR", fmt.Sprintf("Failed to generate pairing code: %v", err)))
 				continue
 			}
+			out.PauseInline()
 			endpoints := cliui.DetectEndpoints(cfg.Addr, cfg.PublicURL)
 			out.Println()
 			out.Println(ui.RenderPairCodeBox(code, expiresAt, endpoints))
 			out.Println(ui.RenderControlsBar())
+			out.ResumeInline()
 
 		case "d":
 			devices, err := database.ListDevices(ctx)
@@ -271,9 +252,11 @@ func runInteractiveControls(
 				out.Println(ui.StatusLine("ERR", fmt.Sprintf("Failed to list devices: %v", err)))
 				continue
 			}
+			out.PauseInline()
 			out.Println()
 			out.Println(ui.RenderDevicesTable(devices))
 			out.Println(ui.RenderControlsBar())
+			out.ResumeInline()
 
 		case "s":
 			stats, err := database.GetServerStats(ctx)
@@ -286,6 +269,7 @@ func runInteractiveControls(
 				out.Println(ui.StatusLine("ERR", fmt.Sprintf("Failed to list devices: %v", err)))
 				continue
 			}
+			out.PauseInline()
 			out.Println()
 			out.Println(ui.RenderStatusReport(cliui.StatusSummary{
 				Version:    config.Version,
@@ -296,10 +280,13 @@ func runInteractiveControls(
 				Stats:      stats,
 			}, devices))
 			out.Println(ui.RenderControlsBar())
+			out.ResumeInline()
 
 		case "r":
+			out.PauseInline()
 			handleInteractiveRevoke(ui, database, out, reader)
 			out.Println(ui.RenderControlsBar())
+			out.ResumeInline()
 
 		case "c":
 			activeCount, err := database.CountActiveDevices(ctx)
@@ -307,6 +294,7 @@ func runInteractiveControls(
 				out.Println(ui.StatusLine("ERR", fmt.Sprintf("Failed to count devices: %v", err)))
 				continue
 			}
+			out.PauseInline()
 			out.Print("\x1b[2J\x1b[H")
 			printStartupBanner("", time.Time{}, activeCount)
 
@@ -324,7 +312,7 @@ func runInteractiveControls(
 	}
 }
 
-func handleInteractiveRevoke(ui *cliui.UI, database *db.DB, out *syncWriter, reader *bufio.Reader) {
+func handleInteractiveRevoke(ui *cliui.UI, database *db.DB, out *cliui.LiveWriter, reader *bufio.Reader) {
 	ctx := context.Background()
 	devices, err := database.ListDevices(ctx)
 	if err != nil {
@@ -485,7 +473,7 @@ func runStatus(ui *cliui.UI, args []string) error {
 
 func runDevices(ui *cliui.UI, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: click-server devices <list|revoke|remove> [args]")
+		return errors.New("usage: click-server devices <list|rename|revoke|remove> [args]")
 	}
 
 	cfg := config.LoadFromEnv()
@@ -511,6 +499,42 @@ func runDevices(ui *cliui.UI, args []string) error {
 			return err
 		}
 		fmt.Println(ui.RenderDevicesTable(devices))
+		return nil
+
+	case "rename":
+		fs := flag.NewFlagSet("devices rename", flag.ContinueOnError)
+		fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Data directory path")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() < 2 {
+			return errors.New("usage: click-server devices rename <deviceId> <newName> [--data-dir ./data]")
+		}
+		deviceID := strings.TrimSpace(fs.Arg(0))
+		newName := strings.TrimSpace(strings.Join(fs.Args()[1:], " "))
+		if newName == "" {
+			return errors.New("new device name cannot be empty")
+		}
+
+		absDataDir, err := cfg.ResolveDataDir()
+		if err != nil {
+			return err
+		}
+		database, err := db.Open(absDataDir)
+		if err != nil {
+			return err
+		}
+		defer database.Close()
+
+		updated, oldFolder, err := database.RenameDevice(context.Background(), deviceID, newName, true, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		msg := fmt.Sprintf("Renamed %s to %q (folder: photos/%s).", updated.ID, updated.Name, updated.StorageDir)
+		if oldFolder != "" && oldFolder != updated.StorageDir {
+			msg = fmt.Sprintf("Renamed %s to %q (photos/%s -> photos/%s).", updated.ID, updated.Name, oldFolder, updated.StorageDir)
+		}
+		fmt.Println(ui.StatusLine("OK", msg))
 		return nil
 
 	case "revoke", "remove":
@@ -545,7 +569,7 @@ func runDevices(ui *cliui.UI, args []string) error {
 		return nil
 
 	default:
-		return fmt.Errorf("unknown devices subcommand %q (expected list, revoke, or remove)", args[0])
+		return fmt.Errorf("unknown devices subcommand %q (expected list, rename, revoke, or remove)", args[0])
 	}
 }
 

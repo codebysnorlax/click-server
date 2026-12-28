@@ -7,7 +7,10 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"click-server/internal/auth"
 	"click-server/internal/cliui"
@@ -15,6 +18,15 @@ import (
 	"click-server/internal/db"
 	"click-server/internal/storage"
 )
+
+const maxDeviceNameRunes = 80
+
+// InlineStatusWriter is optionally implemented by log outputs that render
+// routine heartbeats in-place on a single terminal line.
+type InlineStatusWriter interface {
+	io.Writer
+	UpdateInline(line string)
+}
 
 // Server wires HTTP routes, auth, storage, and structured request logging.
 type Server struct {
@@ -26,6 +38,9 @@ type Server struct {
 	pairLimiter *auth.RateLimiter
 	serverID    string
 	mux         *http.ServeMux
+	devMu       sync.Mutex
+	devLocks    map[string]*sync.RWMutex
+	healthSeq   atomic.Uint64
 }
 
 // NewServer constructs an HTTP API server.
@@ -46,9 +61,21 @@ func NewServer(
 		pairLimiter: auth.NewRateLimiter(10, 5*time.Minute),
 		serverID:    serverID,
 		mux:         http.NewServeMux(),
+		devLocks:    make(map[string]*sync.RWMutex),
 	}
 	s.routes()
 	return s
+}
+
+func (s *Server) lockForDevice(deviceID string) *sync.RWMutex {
+	s.devMu.Lock()
+	defer s.devMu.Unlock()
+	if l, ok := s.devLocks[deviceID]; ok {
+		return l
+	}
+	l := &sync.RWMutex{}
+	s.devLocks[deviceID] = l
+	return l
 }
 
 // Handler returns the root HTTP handler with request logging middleware.
@@ -65,6 +92,7 @@ func (s *Server) routes() {
 	}
 
 	s.mux.Handle("GET /api/v1/devices/me", withAuth(s.handleDeviceMe))
+	s.mux.Handle("PATCH /api/v1/devices/me", withAuth(s.handleUpdateDeviceMe))
 	s.mux.Handle("POST /api/v1/devices/rotate-token", withAuth(s.handleRotateToken))
 	s.mux.Handle("POST /api/v1/devices/unpair", withAuth(s.handleUnpair))
 	s.mux.Handle("POST /api/v1/uploads/initiate", withAuth(s.handleInitiateUpload))
@@ -92,6 +120,17 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(rec, r)
 		if s.logOut != nil && s.ui != nil {
+			isHeartbeat := r.Method == http.MethodGet &&
+				(r.URL.Path == "/health" || r.URL.Path == "/api/v1/devices/me") &&
+				rec.status >= 200 && rec.status < 300
+			if isHeartbeat {
+				if iw, ok := s.logOut.(InlineStatusWriter); ok {
+					seq := s.healthSeq.Add(1)
+					line := s.ui.FormatHealthTicker(start, rec.status, r.Method, r.URL.Path, time.Since(start), rec.detail, seq)
+					iw.UpdateInline(line)
+					return
+				}
+			}
 			line := s.ui.FormatRequestLog(start, rec.status, r.Method, r.URL.Path, time.Since(start), rec.detail)
 			fmt.Fprintln(s.logOut, line)
 		}
@@ -99,6 +138,9 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if sr, ok := w.(*statusRecorder); ok {
+		sr.detail = "ok"
+	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"status":        "ok",
 		"serverId":      s.serverID,
@@ -132,7 +174,7 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	deviceName := strings.TrimSpace(req.DeviceName)
+	deviceName := normalizeDisplayDeviceName(req.DeviceName)
 	if deviceName == "" {
 		deviceName = "Android Device"
 	}
@@ -167,11 +209,16 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var storageDir string
+	if createdDev, getErr := s.db.GetDeviceByID(r.Context(), deviceID); getErr == nil {
+		storageDir = createdDev.StorageDir
+	}
+
 	if sr, ok := w.(*statusRecorder); ok {
 		sr.detail = fmt.Sprintf("paired %s (%s)", deviceID, deviceName)
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"deviceId":      deviceID,
 		"serverId":      s.serverID,
 		"deviceToken":   deviceToken,
@@ -179,7 +226,11 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		"serverVersion": config.Version,
 		"apiVersion":    config.APIVersion,
 		"pairedAt":      now.Format(time.RFC3339),
-	})
+	}
+	if storageDir != "" {
+		resp["storageDir"] = storageDir
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleDeviceMe(w http.ResponseWriter, r *http.Request) {
@@ -189,9 +240,14 @@ func (s *Server) handleDeviceMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if sr, ok := w.(*statusRecorder); ok {
+		sr.detail = dev.Name
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deviceId":      dev.ID,
 		"deviceName":    dev.Name,
+		"storageDir":    dev.StorageDir,
 		"serverId":      s.serverID,
 		"serverName":    s.cfg.ServerName,
 		"registered":    true,
@@ -199,6 +255,93 @@ func (s *Server) handleDeviceMe(w http.ResponseWriter, r *http.Request) {
 		"apiVersion":    config.APIVersion,
 		"serverTime":    time.Now().UTC().Format(time.RFC3339),
 	})
+}
+
+type updateDeviceMeRequest struct {
+	DeviceName string `json:"deviceName"`
+}
+
+func (s *Server) handleUpdateDeviceMe(w http.ResponseWriter, r *http.Request) {
+	dev, ok := auth.DeviceFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "Invalid or revoked device token.")
+		return
+	}
+
+	var req updateDeviceMeRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
+		return
+	}
+
+	trimmedRaw := cleanSingleLine(req.DeviceName)
+	if trimmedRaw == "" {
+		writeError(w, http.StatusBadRequest, "deviceName is required.")
+		return
+	}
+	if utf8.RuneCountInString(trimmedRaw) > maxDeviceNameRunes {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("deviceName must be %d characters or fewer.", maxDeviceNameRunes))
+		return
+	}
+
+	dl := s.lockForDevice(dev.ID)
+	dl.Lock()
+	defer dl.Unlock()
+
+	now := time.Now().UTC()
+	updatedDev, oldFolder, err := s.db.RenameDevice(r.Context(), dev.ID, trimmedRaw, false, now)
+	if err != nil {
+		if errors.Is(err, db.ErrDeviceNotFound) {
+			writeError(w, http.StatusUnauthorized, "Invalid or revoked device token.")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "Failed to update device name.")
+		return
+	}
+
+	if sr, ok := w.(*statusRecorder); ok {
+		if oldFolder != "" && oldFolder != updatedDev.StorageDir {
+			sr.detail = fmt.Sprintf("renamed %s (%s -> %s)", updatedDev.ID, oldFolder, updatedDev.StorageDir)
+		} else {
+			sr.detail = fmt.Sprintf("renamed %s (%s)", updatedDev.ID, updatedDev.Name)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deviceId":      updatedDev.ID,
+		"deviceName":    updatedDev.Name,
+		"storageDir":    updatedDev.StorageDir,
+		"serverId":      s.serverID,
+		"serverName":    s.cfg.ServerName,
+		"registered":    true,
+		"serverVersion": config.Version,
+		"apiVersion":    config.APIVersion,
+		"serverTime":    now.Format(time.RFC3339),
+	})
+}
+
+func cleanSingleLine(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func normalizeDisplayDeviceName(raw string) string {
+	cleaned := cleanSingleLine(raw)
+	if cleaned == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(cleaned) <= maxDeviceNameRunes {
+		return cleaned
+	}
+	runes := []rune(cleaned)
+	return strings.TrimSpace(string(runes[:maxDeviceNameRunes]))
 }
 
 func (s *Server) handleRotateToken(w http.ResponseWriter, r *http.Request) {
@@ -365,6 +508,10 @@ func (s *Server) handleUploadContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	dl := s.lockForDevice(dev.ID)
+	dl.RLock()
+	defer dl.RUnlock()
+
 	u, err := s.db.GetUpload(r.Context(), dev.ID, uploadID)
 	if err != nil {
 		if errors.Is(err, db.ErrUploadNotFound) {
@@ -408,10 +555,22 @@ func (s *Server) handleUploadContent(w http.ResponseWriter, r *http.Request) {
 		capturedAt = time.Now().UTC()
 	}
 
+	freshDev, err := s.db.GetDeviceByID(r.Context(), dev.ID)
+	if err != nil || freshDev.RevokedAt.Valid {
+		writeError(w, http.StatusUnauthorized, "Invalid or revoked device token.")
+		return
+	}
+
+	deviceDir := freshDev.StorageDir
+	if !storage.IsSafeFolderSegment(deviceDir) {
+		deviceDir = dev.StorageDir
+	}
+
 	maxBytes := s.cfg.MaxUploadBytes()
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 
 	res, err := s.store.SaveVerified(
+		deviceDir,
 		u.UploadID,
 		r.Body,
 		u.ExpectedSizeBytes,
@@ -466,6 +625,10 @@ func (s *Server) handleGetUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "Upload not found.")
 		return
 	}
+
+	dl := s.lockForDevice(dev.ID)
+	dl.RLock()
+	defer dl.RUnlock()
 
 	u, err := s.db.GetUpload(r.Context(), dev.ID, uploadID)
 	if err != nil {

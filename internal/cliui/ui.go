@@ -3,9 +3,11 @@ package cliui
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
@@ -139,6 +141,11 @@ func New() *UI {
 		isTTY:    isTTY,
 		renderer: r,
 	}
+}
+
+// IsTTY reports whether styled interactive terminal output is enabled for stdout.
+func (u *UI) IsTTY() bool {
+	return u != nil && u.isTTY
 }
 
 func isExcludedInterface(name string) bool {
@@ -619,12 +626,16 @@ func (u *UI) RenderDevicesTable(devices []db.Device) string {
 		return u.StatusLine("INFO", "No paired devices found.")
 	}
 
-	headers := []string{"DEVICE ID", "NAME", "STATUS", "PHOTOS", "STORAGE", "LAST SEEN", "PAIRED AT"}
+	headers := []string{"DEVICE ID", "NAME", "STATUS", "PHOTOS", "STORAGE", "FOLDER", "LAST SEEN", "PAIRED AT"}
 	rows := make([][]string, 0, len(devices))
 	for _, d := range devices {
 		status := "ACTIVE"
 		if d.RevokedAt.Valid {
 			status = "REVOKED"
+		}
+		folder := d.StorageDir
+		if folder == "" {
+			folder = "-"
 		}
 		rows = append(rows, []string{
 			d.ID,
@@ -632,6 +643,7 @@ func (u *UI) RenderDevicesTable(devices []db.Device) string {
 			status,
 			fmt.Sprintf("%d", d.PhotoCount),
 			FormatBytes(d.TotalBytes),
+			truncate(folder, 28),
 			formatTimestamp(d.LastSeenAt),
 			formatTimestamp(d.CreatedAt),
 		})
@@ -741,10 +753,7 @@ func (u *UI) StatusLine(tag, message string) string {
 // FormatRequestLog formats a single-line aligned HTTP request log.
 func (u *UI) FormatRequestLog(ts time.Time, status int, method, path string, dur time.Duration, detail string) string {
 	timeStr := ts.Local().Format("15:04:05")
-	durStr := dur.Round(time.Millisecond).String()
-	if dur < time.Millisecond {
-		durStr = fmt.Sprintf("%dus", dur.Microseconds())
-	}
+	durStr := formatRequestDuration(dur)
 
 	base := fmt.Sprintf("%s  %3d  %-5s %-38s %7s", timeStr, status, method, path, durStr)
 	if detail != "" {
@@ -770,6 +779,142 @@ func (u *UI) FormatRequestLog(ts time.Time, status int, method, path string, dur
 	}
 
 	return fmt.Sprintf("%s  %s  %-5s %-38s %7s%s", styledTime, styledStatus, method, path, durStr, styledDetail)
+}
+
+// FormatHealthTicker formats a compact single-line heartbeat summary suitable for in-place updates.
+func (u *UI) FormatHealthTicker(ts time.Time, status int, method, path string, dur time.Duration, detail string, seq uint64) string {
+	_ = method
+	timeStr := ts.Local().Format("15:04:05")
+	durStr := formatRequestDuration(dur)
+	spinners := []string{"|", "/", "-", `\`}
+	spinner := spinners[seq%uint64(len(spinners))]
+
+	target := strings.TrimSpace(detail)
+	if target == "" {
+		target = "ok"
+	}
+	target = truncate(target, 12)
+	pathLabel := truncate(path, 18)
+	seqLabel := fmt.Sprintf("#%d", seq)
+
+	if !u.isTTY {
+		return fmt.Sprintf("[HEALTH] %s  %3d  %-18s %6s  %-12s  %s", timeStr, status, pathLabel, durStr, target, seqLabel)
+	}
+
+	badge := u.renderer.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("232")).
+		Background(lipgloss.Color("114")).
+		Padding(0, 1).
+		Render("HEALTH")
+	spinStyle := u.renderer.NewStyle().Bold(true).Foreground(lipgloss.Color("114")).Render(spinner)
+	timeStyle := u.renderer.NewStyle().Foreground(lipgloss.Color("244")).Render(timeStr)
+	statusStyle := u.renderer.NewStyle().Bold(true).Foreground(lipgloss.Color("114")).Render(fmt.Sprintf("%3d", status))
+	targetStyle := u.renderer.NewStyle().Foreground(lipgloss.Color("252")).Render(fmt.Sprintf("%-12s", target))
+	seqStyle := u.renderer.NewStyle().Foreground(lipgloss.Color("244")).Render(seqLabel)
+
+	return fmt.Sprintf("%s  %s  %s  %s  %-18s  %6s  %s  %s",
+		badge, spinStyle, timeStyle, statusStyle, pathLabel, durStr, targetStyle, seqStyle)
+}
+
+func formatRequestDuration(dur time.Duration) string {
+	if dur < time.Millisecond {
+		return fmt.Sprintf("%dus", dur.Microseconds())
+	}
+	return dur.Round(time.Millisecond).String()
+}
+
+// LiveWriter serializes terminal writes and renders in-place single-line status updates cleanly.
+type LiveWriter struct {
+	mu         sync.Mutex
+	w          io.Writer
+	isTTY      bool
+	hasInline  bool
+	lastInline string
+	paused     bool
+}
+
+// NewLiveWriter creates a synchronized writer supporting non-scrolling inline updates on TTYs.
+func NewLiveWriter(w io.Writer, isTTY bool) *LiveWriter {
+	return &LiveWriter{
+		w:     w,
+		isTTY: isTTY,
+	}
+}
+
+func (lw *LiveWriter) writeLocked(p []byte) (int, error) {
+	if lw.isTTY && lw.hasInline {
+		_, _ = io.WriteString(lw.w, "\r\033[2K")
+		lw.hasInline = false
+	}
+	n, err := lw.w.Write(p)
+	if err == nil && lw.isTTY && !lw.paused && lw.lastInline != "" && len(p) > 0 && p[len(p)-1] == '\n' {
+		_, _ = io.WriteString(lw.w, "\r\033[2K"+lw.lastInline)
+		lw.hasInline = true
+	}
+	return n, err
+}
+
+// Write implements io.Writer safely around any active inline status line.
+func (lw *LiveWriter) Write(p []byte) (int, error) {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	return lw.writeLocked(p)
+}
+
+// Println writes a line safely around any active inline status line.
+func (lw *LiveWriter) Println(a ...any) {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	line := fmt.Sprintln(a...)
+	_, _ = lw.writeLocked([]byte(line))
+}
+
+// Print writes raw text safely, clearing any active inline status line first.
+func (lw *LiveWriter) Print(s string) {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	_, _ = lw.writeLocked([]byte(s))
+}
+
+// UpdateInline updates the single in-place terminal status line on TTYs.
+// When stdout is not a TTY, UpdateInline returns cleanly without emitting control codes.
+func (lw *LiveWriter) UpdateInline(line string) {
+	if !lw.isTTY {
+		return
+	}
+	cleaned := strings.NewReplacer("\r", "", "\n", " ").Replace(line)
+
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	lw.lastInline = cleaned
+	if lw.paused || cleaned == "" {
+		return
+	}
+	_, _ = io.WriteString(lw.w, "\r\033[2K"+cleaned)
+	lw.hasInline = true
+}
+
+// PauseInline clears any displayed inline status line and prevents updates until ResumeInline.
+func (lw *LiveWriter) PauseInline() {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	lw.paused = true
+	if lw.isTTY && lw.hasInline {
+		_, _ = io.WriteString(lw.w, "\r\033[2K")
+		lw.hasInline = false
+	}
+}
+
+// ResumeInline re-enables inline updates and repaints the last status line if present.
+func (lw *LiveWriter) ResumeInline() {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	lw.paused = false
+	if lw.isTTY && lw.lastInline != "" {
+		_, _ = io.WriteString(lw.w, "\r\033[2K"+lw.lastInline)
+		lw.hasInline = true
+	}
 }
 
 func formatRow(cols []string, widths []int) string {

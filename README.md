@@ -5,7 +5,7 @@ Self-hosted Go/Ubuntu photo backup backend for **Click** (`click-frontend` v1.1.
 ## Features
 - Pure-Go SQLite (`modernc.org/sqlite`) with WAL mode, foreign keys, and `synchronous = FULL`
 - Zero-CGo single binary deployment
-- Lossless original-byte photo storage under `<DATA_DIR>/photos/YYYY/MM/`
+- Lossless original-byte photo storage organized per device under `<DATA_DIR>/photos/<DeviceName>_<shortDeviceId>/YYYY/MM/`
 - Atomic staged writes (`.staging/<uploadId>.part`), streaming SHA-256 verification, and `fsync` on file + destination directory
 - 256-bit opaque device bearer tokens (stored only as SHA-256 hashes) with instant token rotation and revocation
 - One-time pairing codes (`XXXX-XXXX`, unambiguous alphabet, 10m default TTL) with per-IP rate limiting
@@ -37,8 +37,11 @@ click-server serve --addr :8080 --data-dir ./data
 # Generate a new one-time pairing code
 click-server pair-code --ttl 10m
 
-# List paired devices
+# List paired devices and their storage folders
 click-server devices list
+
+# Rename a device and move its storage folder cleanly
+click-server devices rename <deviceId> "<New Name>"
 
 # Revoke a paired device immediately
 click-server devices revoke <deviceId>

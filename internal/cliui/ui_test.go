@@ -1,10 +1,12 @@
 package cliui
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"click-server/internal/db"
@@ -134,6 +136,7 @@ func TestFormatBytesAndStatusUI(t *testing.T) {
 		{
 			ID:         "dev_abc123",
 			Name:       "Pixel 9",
+			StorageDir: "Pixel_9_abc123",
 			CreatedAt:  "2026-12-28T10:00:00Z",
 			LastSeenAt: "2026-12-28T10:05:00Z",
 			PhotoCount: 12,
@@ -142,6 +145,7 @@ func TestFormatBytesAndStatusUI(t *testing.T) {
 		{
 			ID:         "dev_old999",
 			Name:       "Old Phone",
+			StorageDir: "Old_Phone_old999",
 			CreatedAt:  "2026-12-20T10:00:00Z",
 			LastSeenAt: "2026-12-21T10:00:00Z",
 			RevokedAt:  sql.NullString{String: "2026-12-22T00:00:00Z", Valid: true},
@@ -164,7 +168,7 @@ func TestFormatBytesAndStatusUI(t *testing.T) {
 		},
 	}, devices)
 
-	for _, want := range []string{"PHOTOS", "STORAGE", "Pixel 9", "25.0 MB", "REVOKED", "Photos Stored   : 15", "31.0 MB"} {
+	for _, want := range []string{"PHOTOS", "STORAGE", "FOLDER", "Pixel 9", "Pixel_9_abc123", "25.0 MB", "REVOKED", "Photos Stored   : 15", "31.0 MB"} {
 		if !strings.Contains(report, want) {
 			t.Fatalf("expected status report to contain %q, got:\n%s", want, report)
 		}
@@ -173,5 +177,54 @@ func TestFormatBytesAndStatusUI(t *testing.T) {
 	controls := u.RenderControlsBar()
 	if !strings.Contains(controls, "[p] New Pair QR") || !strings.Contains(controls, "[q] Quit") {
 		t.Fatalf("unexpected controls bar: %q", controls)
+	}
+}
+
+func TestLiveWriterAndHealthTicker(t *testing.T) {
+	u := &UI{isTTY: false}
+	t1 := time.Date(2026, 12, 28, 21, 5, 12, 0, time.UTC)
+	line1 := u.FormatHealthTicker(t1, 200, "GET", "/api/v1/devices/me", 412*time.Microsecond, "Very Long Device Name Pixel", 1)
+	line2 := u.FormatHealthTicker(t1, 200, "GET", "/health", 2*time.Millisecond, "", 2)
+
+	if strings.Contains(line1, "\n") || !strings.Contains(line1, "#1") || !strings.Contains(line1, "/api/v1/devices/me") {
+		t.Fatalf("unexpected formatted health ticker 1: %q", line1)
+	}
+	if !strings.Contains(line2, "#2") || !strings.Contains(line2, "ok") {
+		t.Fatalf("unexpected formatted health ticker 2: %q", line2)
+	}
+
+	// TTY mode writes inline carriage return clear + re-pins after newline logs + respects pause/resume.
+	var ttyBuf bytes.Buffer
+	ttyW := NewLiveWriter(&ttyBuf, true)
+	ttyW.UpdateInline("HEALTH | #1")
+	if strings.Contains(ttyBuf.String(), "\n") {
+		t.Fatalf("inline update must not emit newline, got %q", ttyBuf.String())
+	}
+	ttyW.Println("UPLOAD OK")
+	if !strings.HasSuffix(ttyBuf.String(), "UPLOAD OK\n\r\033[2KHEALTH | #1") {
+		t.Fatalf("expected Println to repin inline ticker neatly after newline, got %q", ttyBuf.String())
+	}
+
+	ttyW.PauseInline()
+	beforePauseLen := ttyBuf.Len()
+	ttyW.UpdateInline("HEALTH / #2")
+	if ttyBuf.Len() != beforePauseLen {
+		t.Fatalf("paused LiveWriter must not write inline updates")
+	}
+	ttyW.ResumeInline()
+	if !strings.HasSuffix(ttyBuf.String(), "\r\033[2KHEALTH / #2") {
+		t.Fatalf("expected ResumeInline to paint latest inline status, got %q", ttyBuf.String())
+	}
+
+	// Non-TTY mode never writes ANSI control codes or inline spam.
+	var plainBuf bytes.Buffer
+	plainW := NewLiveWriter(&plainBuf, false)
+	plainW.UpdateInline("HEALTH | #1")
+	if plainBuf.Len() != 0 {
+		t.Fatalf("expected non-TTY UpdateInline to produce 0 bytes, got %q", plainBuf.String())
+	}
+	plainW.Println("UPLOAD OK")
+	if plainBuf.String() != "UPLOAD OK\n" {
+		t.Fatalf("unexpected non-TTY Println output: %q", plainBuf.String())
 	}
 }

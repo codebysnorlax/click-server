@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"click-server/internal/storage"
+
 	_ "modernc.org/sqlite"
 )
 
@@ -28,6 +30,7 @@ var (
 type Device struct {
 	ID         string
 	Name       string
+	StorageDir string
 	TokenHash  string
 	CreatedAt  string
 	LastSeenAt string
@@ -133,6 +136,7 @@ CREATE TABLE IF NOT EXISTS pairing_codes (
 CREATE TABLE IF NOT EXISTS devices (
 	id TEXT PRIMARY KEY,
 	name TEXT NOT NULL,
+	storage_dir TEXT NOT NULL DEFAULT '',
 	token_hash TEXT NOT NULL UNIQUE,
 	created_at TEXT NOT NULL,
 	last_seen_at TEXT NOT NULL,
@@ -162,8 +166,18 @@ CREATE TABLE IF NOT EXISTS uploads (
 		return err
 	}
 
+	hasStorageDir, err := d.hasColumn(ctx, "devices", "storage_dir")
+	if err != nil {
+		return fmt.Errorf("inspect devices schema: %w", err)
+	}
+	if !hasStorageDir {
+		if _, err := d.sql.ExecContext(ctx, `ALTER TABLE devices ADD COLUMN storage_dir TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add devices.storage_dir: %w", err)
+		}
+	}
+
 	var existing string
-	err := d.sql.QueryRowContext(ctx, `SELECT value FROM server_meta WHERE key = 'server_id'`).Scan(&existing)
+	err = d.sql.QueryRowContext(ctx, `SELECT value FROM server_meta WHERE key = 'server_id'`).Scan(&existing)
 	if errors.Is(err, sql.ErrNoRows) {
 		buf := make([]byte, 8)
 		if _, rerr := rand.Read(buf); rerr != nil {
@@ -175,6 +189,177 @@ CREATE TABLE IF NOT EXISTS uploads (
 		}
 	} else if err != nil {
 		return fmt.Errorf("query server_id: %w", err)
+	}
+
+	if err := d.migrateDeviceStorage(ctx); err != nil {
+		return fmt.Errorf("migrate device folders: %w", err)
+	}
+
+	return nil
+}
+
+func (d *DB) hasColumn(ctx context.Context, tableName, colName string) (bool, error) {
+	rows, err := d.sql.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", tableName))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return false, err
+		}
+		if name == colName {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func (d *DB) migrateDeviceStorage(ctx context.Context) error {
+	// 1. Ensure every device has a unique, safe storage_dir.
+	devRows, err := d.sql.QueryContext(ctx, `SELECT id, name, storage_dir FROM devices ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return err
+	}
+
+	type devEntry struct {
+		id         string
+		name       string
+		storageDir string
+	}
+	var allDevs []devEntry
+	taken := make(map[string]struct{})
+	for devRows.Next() {
+		var entry devEntry
+		if err := devRows.Scan(&entry.id, &entry.name, &entry.storageDir); err != nil {
+			_ = devRows.Close()
+			return err
+		}
+		allDevs = append(allDevs, entry)
+		if entry.storageDir != "" && storage.IsSafeFolderSegment(entry.storageDir) {
+			taken[entry.storageDir] = struct{}{}
+		}
+	}
+	if err := devRows.Err(); err != nil {
+		_ = devRows.Close()
+		return err
+	}
+	_ = devRows.Close()
+
+	for _, entry := range allDevs {
+		if entry.storageDir != "" && storage.IsSafeFolderSegment(entry.storageDir) {
+			continue
+		}
+		resolved := storage.ResolveUniqueDeviceFolderName(entry.id, entry.name, taken)
+		taken[resolved] = struct{}{}
+		if _, err := d.sql.ExecContext(ctx, `UPDATE devices SET storage_dir = ? WHERE id = ?`, resolved, entry.id); err != nil {
+			return err
+		}
+	}
+
+	if strings.TrimSpace(d.dataDir) == "" {
+		return nil
+	}
+
+	// 2. Migrate any existing verified uploads into photos/<storageDir>/YYYY/MM/.
+	upRows, err := d.sql.QueryContext(
+		ctx,
+		`SELECT u.upload_id, u.captured_at, u.final_path, d.storage_dir
+		 FROM uploads u
+		 JOIN devices d ON d.id = u.device_id
+		 WHERE u.status = 'SERVER_VERIFIED' AND u.durable = 1 AND u.final_path IS NOT NULL`,
+	)
+	if err != nil {
+		return err
+	}
+
+	type legacyUpload struct {
+		uploadID   string
+		capturedAt string
+		finalPath  string
+		storageDir string
+	}
+	var candidates []legacyUpload
+	for upRows.Next() {
+		var (
+			item      legacyUpload
+			finalPath sql.NullString
+		)
+		if err := upRows.Scan(&item.uploadID, &item.capturedAt, &finalPath, &item.storageDir); err != nil {
+			_ = upRows.Close()
+			return err
+		}
+		if finalPath.Valid && strings.TrimSpace(finalPath.String) != "" && storage.IsSafeFolderSegment(item.storageDir) {
+			item.finalPath = finalPath.String
+			candidates = append(candidates, item)
+		}
+	}
+	if err := upRows.Err(); err != nil {
+		_ = upRows.Close()
+		return err
+	}
+	_ = upRows.Close()
+
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	photosRoot := filepath.Clean(filepath.Join(d.dataDir, "photos"))
+	for _, item := range candidates {
+		srcPath := strings.TrimSpace(item.finalPath)
+		if !filepath.IsAbs(srcPath) {
+			srcPath = filepath.Join(d.dataDir, srcPath)
+		}
+		srcPath = filepath.Clean(srcPath)
+
+		rel, relErr := filepath.Rel(photosRoot, srcPath)
+		if relErr != nil {
+			continue
+		}
+		slashRel := filepath.ToSlash(rel)
+		if strings.HasPrefix(slashRel, "..") {
+			continue
+		}
+		if slashRel == item.storageDir || strings.HasPrefix(slashRel, item.storageDir+"/") {
+			continue
+		}
+
+		yearMonthParts := strings.Split(slashRel, "/")
+		var yyyy, mm string
+		if len(yearMonthParts) >= 3 && len(yearMonthParts[0]) == 4 && len(yearMonthParts[1]) == 2 {
+			yyyy, mm = yearMonthParts[0], yearMonthParts[1]
+		} else {
+			t, parseErr := time.Parse(time.RFC3339Nano, item.capturedAt)
+			if parseErr != nil {
+				t = time.Now().UTC()
+			}
+			t = t.UTC()
+			yyyy, mm = t.Format("2006"), t.Format("01")
+		}
+
+		dstPath := filepath.Join(photosRoot, item.storageDir, yyyy, mm, filepath.Base(srcPath))
+		if storage.FileExists(srcPath) {
+			if err := storage.MoveFile(srcPath, dstPath); err != nil {
+				return fmt.Errorf("move legacy photo %s: %w", item.uploadID, err)
+			}
+			storage.CleanupEmptyParents(photosRoot, filepath.Dir(srcPath))
+			if _, err := d.sql.ExecContext(ctx, `UPDATE uploads SET final_path = ? WHERE upload_id = ?`, dstPath, item.uploadID); err != nil {
+				return err
+			}
+		} else if storage.FileExists(dstPath) {
+			if _, err := d.sql.ExecContext(ctx, `UPDATE uploads SET final_path = ? WHERE upload_id = ?`, dstPath, item.uploadID); err != nil {
+				return err
+			}
+		}
 	}
 
 	return nil
@@ -270,11 +455,33 @@ func (d *DB) ConsumePairingCodeAndCreateDevice(
 		return ErrPairingCodeUsed
 	}
 
+	takenRows, err := tx.QueryContext(ctx, `SELECT storage_dir FROM devices WHERE storage_dir != ''`)
+	if err != nil {
+		return err
+	}
+	takenDirs := make(map[string]struct{})
+	for takenRows.Next() {
+		var dir string
+		if scanErr := takenRows.Scan(&dir); scanErr != nil {
+			_ = takenRows.Close()
+			return scanErr
+		}
+		takenDirs[dir] = struct{}{}
+	}
+	if err := takenRows.Err(); err != nil {
+		_ = takenRows.Close()
+		return err
+	}
+	_ = takenRows.Close()
+
+	storageDir := storage.ResolveUniqueDeviceFolderName(deviceID, deviceName, takenDirs)
+
 	_, err = tx.ExecContext(
 		ctx,
-		`INSERT INTO devices (id, name, token_hash, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)`,
+		`INSERT INTO devices (id, name, storage_dir, token_hash, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)`,
 		deviceID,
 		deviceName,
+		storageDir,
 		tokenHash,
 		nowStr,
 		nowStr,
@@ -291,9 +498,9 @@ func (d *DB) AuthenticateDevice(ctx context.Context, tokenHash string, now time.
 	var dev Device
 	err := d.sql.QueryRowContext(
 		ctx,
-		`SELECT id, name, token_hash, created_at, last_seen_at, revoked_at FROM devices WHERE token_hash = ? AND revoked_at IS NULL`,
+		`SELECT id, name, storage_dir, token_hash, created_at, last_seen_at, revoked_at FROM devices WHERE token_hash = ? AND revoked_at IS NULL`,
 		tokenHash,
-	).Scan(&dev.ID, &dev.Name, &dev.TokenHash, &dev.CreatedAt, &dev.LastSeenAt, &dev.RevokedAt)
+	).Scan(&dev.ID, &dev.Name, &dev.StorageDir, &dev.TokenHash, &dev.CreatedAt, &dev.LastSeenAt, &dev.RevokedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrDeviceNotFound
 	}
@@ -308,6 +515,200 @@ func (d *DB) AuthenticateDevice(ctx context.Context, tokenHash string, now time.
 	}
 	dev.LastSeenAt = nowStr
 	return &dev, nil
+}
+
+// GetDeviceByID fetches a device record by ID.
+func (d *DB) GetDeviceByID(ctx context.Context, deviceID string) (*Device, error) {
+	var dev Device
+	err := d.sql.QueryRowContext(
+		ctx,
+		`SELECT id, name, storage_dir, token_hash, created_at, last_seen_at, revoked_at FROM devices WHERE id = ?`,
+		deviceID,
+	).Scan(&dev.ID, &dev.Name, &dev.StorageDir, &dev.TokenHash, &dev.CreatedAt, &dev.LastSeenAt, &dev.RevokedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrDeviceNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &dev, nil
+}
+
+// RenameDevice updates a device's display name and safely renames its per-device photo directory
+// and stored upload final_path records in a serialized SQLite transaction.
+func (d *DB) RenameDevice(
+	ctx context.Context,
+	deviceID, newName string,
+	allowRevoked bool,
+	now time.Time,
+) (*Device, string, error) {
+	trimmedName := strings.TrimSpace(newName)
+	if trimmedName == "" {
+		return nil, "", errors.New("device name cannot be empty")
+	}
+
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var dev Device
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT id, name, storage_dir, token_hash, created_at, last_seen_at, revoked_at FROM devices WHERE id = ?`,
+		deviceID,
+	).Scan(&dev.ID, &dev.Name, &dev.StorageDir, &dev.TokenHash, &dev.CreatedAt, &dev.LastSeenAt, &dev.RevokedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", ErrDeviceNotFound
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if !allowRevoked && dev.RevokedAt.Valid {
+		return nil, "", ErrDeviceNotFound
+	}
+
+	otherRows, err := tx.QueryContext(ctx, `SELECT storage_dir FROM devices WHERE id != ? AND storage_dir != ''`, deviceID)
+	if err != nil {
+		return nil, "", err
+	}
+	takenDirs := make(map[string]struct{})
+	for otherRows.Next() {
+		var dir string
+		if scanErr := otherRows.Scan(&dir); scanErr != nil {
+			_ = otherRows.Close()
+			return nil, "", scanErr
+		}
+		takenDirs[dir] = struct{}{}
+	}
+	if err := otherRows.Err(); err != nil {
+		_ = otherRows.Close()
+		return nil, "", err
+	}
+	_ = otherRows.Close()
+
+	oldStorageDir := dev.StorageDir
+	newStorageDir := storage.ResolveUniqueDeviceFolderName(dev.ID, trimmedName, takenDirs)
+
+	photosRoot := ""
+	movedOnDisk := false
+	if strings.TrimSpace(d.dataDir) != "" && oldStorageDir != "" && oldStorageDir != newStorageDir {
+		photosRoot = filepath.Clean(filepath.Join(d.dataDir, "photos"))
+		if err := storage.RenameDeviceDir(photosRoot, oldStorageDir, newStorageDir); err != nil {
+			return nil, "", err
+		}
+		movedOnDisk = true
+	}
+
+	revertDiskMove := func() {
+		if movedOnDisk && photosRoot != "" {
+			_ = storage.RenameDeviceDir(photosRoot, newStorageDir, oldStorageDir)
+		}
+	}
+
+	nowStr := now.UTC().Format(time.RFC3339)
+	nextLastSeen := dev.LastSeenAt
+	if !dev.RevokedAt.Valid {
+		nextLastSeen = nowStr
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE devices SET name = ?, storage_dir = ?, last_seen_at = ? WHERE id = ?`,
+		trimmedName,
+		newStorageDir,
+		nextLastSeen,
+		deviceID,
+	); err != nil {
+		revertDiskMove()
+		return nil, "", err
+	}
+
+	if movedOnDisk && photosRoot != "" {
+		upRows, err := tx.QueryContext(
+			ctx,
+			`SELECT upload_id, final_path FROM uploads WHERE device_id = ? AND final_path IS NOT NULL`,
+			deviceID,
+		)
+		if err != nil {
+			revertDiskMove()
+			return nil, "", err
+		}
+		type pathUpdate struct {
+			uploadID  string
+			finalPath string
+		}
+		var pathUpdates []pathUpdate
+		for upRows.Next() {
+			var (
+				uID   string
+				fPath sql.NullString
+			)
+			if scanErr := upRows.Scan(&uID, &fPath); scanErr != nil {
+				_ = upRows.Close()
+				revertDiskMove()
+				return nil, "", scanErr
+			}
+			if fPath.Valid && strings.TrimSpace(fPath.String) != "" {
+				pathUpdates = append(pathUpdates, pathUpdate{uploadID: uID, finalPath: fPath.String})
+			}
+		}
+		if err := upRows.Err(); err != nil {
+			_ = upRows.Close()
+			revertDiskMove()
+			return nil, "", err
+		}
+		_ = upRows.Close()
+
+		oldDirAbs := filepath.Clean(filepath.Join(photosRoot, oldStorageDir))
+		newDirAbs := filepath.Clean(filepath.Join(photosRoot, newStorageDir))
+		for _, item := range pathUpdates {
+			origPath := strings.TrimSpace(item.finalPath)
+			isAbs := filepath.IsAbs(origPath)
+			absPath := origPath
+			if !isAbs {
+				absPath = filepath.Join(d.dataDir, origPath)
+			}
+			absPath = filepath.Clean(absPath)
+
+			rel, relErr := filepath.Rel(oldDirAbs, absPath)
+			if relErr != nil {
+				continue
+			}
+			slashRel := filepath.ToSlash(rel)
+			if slashRel == "." || strings.HasPrefix(slashRel, "..") {
+				continue
+			}
+
+			updatedPath := filepath.Join(newDirAbs, rel)
+			if !isAbs {
+				updatedPath = filepath.Join("photos", newStorageDir, rel)
+			}
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE uploads SET final_path = ?, updated_at = ? WHERE upload_id = ?`,
+				updatedPath,
+				nowStr,
+				item.uploadID,
+			); err != nil {
+				revertDiskMove()
+				return nil, "", err
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		revertDiskMove()
+		return nil, "", err
+	}
+
+	dev.Name = trimmedName
+	dev.StorageDir = newStorageDir
+	dev.LastSeenAt = nextLastSeen
+	return &dev, oldStorageDir, nil
 }
 
 // RotateDeviceToken atomically replaces a device's token_hash.
@@ -432,6 +833,7 @@ func (d *DB) ListDevices(ctx context.Context) ([]Device, error) {
 		`SELECT
 			d.id,
 			d.name,
+			d.storage_dir,
 			d.token_hash,
 			d.created_at,
 			d.last_seen_at,
@@ -443,7 +845,7 @@ func (d *DB) ListDevices(ctx context.Context) ([]Device, error) {
 		   ON u.device_id = d.id
 		  AND u.status = 'SERVER_VERIFIED'
 		  AND u.durable = 1
-		 GROUP BY d.id, d.name, d.token_hash, d.created_at, d.last_seen_at, d.revoked_at
+		 GROUP BY d.id, d.name, d.storage_dir, d.token_hash, d.created_at, d.last_seen_at, d.revoked_at
 		 ORDER BY d.created_at DESC`,
 	)
 	if err != nil {
@@ -457,6 +859,7 @@ func (d *DB) ListDevices(ctx context.Context) ([]Device, error) {
 		if err := rows.Scan(
 			&dev.ID,
 			&dev.Name,
+			&dev.StorageDir,
 			&dev.TokenHash,
 			&dev.CreatedAt,
 			&dev.LastSeenAt,
